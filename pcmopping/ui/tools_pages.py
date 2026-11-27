@@ -5,6 +5,7 @@ Extensions Navigateurs, Tâches Planifiées, Broyeur & Espace Libre, Processus &
 Paramètres & Historique.
 """
 
+import importlib.util
 import os
 import queue
 import threading
@@ -82,12 +83,7 @@ try:
 except ImportError:
     HAS_PSUTIL = False
 
-try:
-    import send2trash as _s2t_mod  # noqa: F401
-
-    HAS_SEND2TRASH = True
-except ImportError:
-    HAS_SEND2TRASH = False
+HAS_SEND2TRASH = importlib.util.find_spec("send2trash") is not None
 
 
 def _audit_display_path(value: object) -> str:

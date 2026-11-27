@@ -30,11 +30,11 @@ def _run_auto_clean(
     custom_paths: Optional[List[str]] = None,
 ) -> int:
     """Mode silencieux pour le Planificateur de tâches Windows (nettoie uniquement les items sans risque)."""
-    from pcmopping.core.config import AppConfig, DEFAULT_ENABLED_CATEGORIES
-    from pcmopping.core.scanner import Scanner, human_size
     from pcmopping.core.audit import AuditRecordAfterOperationError
     from pcmopping.core.cleanup import clean_detected_item
+    from pcmopping.core.config import DEFAULT_ENABLED_CATEGORIES, AppConfig
     from pcmopping.core.enterprise_policy import PolicyConfigurationError, load_managed_policy
+    from pcmopping.core.scanner import Scanner, human_size
 
     cfg = config or AppConfig.load()
     try:

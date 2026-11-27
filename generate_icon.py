@@ -4,6 +4,7 @@ Design minimaliste monochrome (Noir / Blanc / Gris).
 """
 
 import os
+
 from PIL import Image, ImageDraw
 
 

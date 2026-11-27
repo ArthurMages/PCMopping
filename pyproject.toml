@@ -46,13 +46,14 @@ dev = [
 
 [project.scripts]
 pcmopping = "main:main"
+pcmopping-setup = "setup_main:main"
 
 [project.urls]
 Homepage = "https://github.com/ArthurMages/PCMopping"
 Repository = "https://github.com/ArthurMages/PCMopping.git"
 
 [tool.setuptools]
-py-modules = ["main"]
+py-modules = ["main", "setup_main"]
 
 [tool.setuptools.packages.find]
 include = ["pcmopping*"]

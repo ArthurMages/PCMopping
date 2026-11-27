@@ -18,7 +18,7 @@ import tempfile
 import time
 import unittest
 import zipfile
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -667,6 +667,31 @@ class TestPCMopping(unittest.TestCase):
             self.assertEqual(parse_uninstall_command(r"C:\DoesNotExist\uninst.exe /S")[0], None)
 
         self.assertFalse(set_scheduled_task_enabled("missing_leading_slash", True)[0])
+
+    def test_shred_path_refuses_reparse_point_traversal(self):
+        from types import SimpleNamespace
+
+        from pcmopping.core import system_tools
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "reparse_folder")
+            os.makedirs(target)
+            secret = os.path.join(target, "do_not_wipe.txt")
+            with open(secret, "w", encoding="utf-8") as f:
+                f.write("keep intact")
+            real_lstat = os.lstat
+            with patch.object(
+                system_tools.os,
+                "lstat",
+                side_effect=lambda p: (
+                    SimpleNamespace(st_file_attributes=0x0400)
+                    if os.path.normcase(p) == os.path.normcase(target)
+                    else real_lstat(p)
+                ),
+            ):
+                deleted, _, _ = shred_path(target, passes=1)
+                self.assertEqual(deleted, 0)
+            self.assertTrue(os.path.isfile(secret))
 
     def test_ai_advisor_extensions_and_old_installers(self):
         now = 2_000_000_000.0

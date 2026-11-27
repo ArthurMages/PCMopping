@@ -1217,6 +1217,19 @@ def shred_file(path: str, passes: int = 3) -> int:
     return size
 
 
+def _is_reparse_point(path: str) -> bool:
+    """Retourne True si le chemin est un lien symbolique ou une jonction NTFS."""
+    if os.path.islink(path):
+        return True
+    if os.name == "nt":
+        try:
+            attrs = getattr(os.lstat(path), "st_file_attributes", 0)
+            return bool(attrs & 0x0400)
+        except OSError:
+            return False
+    return False
+
+
 def shred_path(
     target_path: str,
     passes: int = 3,
@@ -1225,7 +1238,7 @@ def shred_path(
     """Détruit de manière irréversible un fichier ou tout un dossier."""
     if not 1 <= passes <= 35:
         raise ValueError("Le nombre de passes doit être compris entre 1 et 35.")
-    if os.path.islink(target_path):
+    if _is_reparse_point(target_path):
         try:
             if os.path.isdir(target_path):
                 os.rmdir(target_path)
@@ -1242,7 +1255,16 @@ def shred_path(
         def on_walk_error(exc: OSError) -> None:
             errors.append(f"{exc.filename or target_path} : {exc}")
 
-        for root, _, filenames in os.walk(target_path, onerror=on_walk_error):
+        for root, dirnames, filenames in os.walk(target_path, onerror=on_walk_error):
+            # Ne jamais descendre dans une jonction NTFS / symlink pour éviter de broyer hors périmètre.
+            safe_dirs: List[str] = []
+            for dn in dirnames:
+                dp = os.path.join(root, dn)
+                if _is_reparse_point(dp):
+                    errors.append(f"{dn} : jonction ou lien symbolique ignoré par sécurité")
+                else:
+                    safe_dirs.append(dn)
+            dirnames[:] = safe_dirs
             for fn in filenames:
                 files.append(os.path.join(root, fn))
     else:
@@ -1262,8 +1284,6 @@ def shred_path(
             errors.append(f"{os.path.basename(fp)} : {exc}")
 
     if os.path.isdir(target_path) and not errors:
-        import shutil
-
         try:
             shutil.rmtree(target_path)
         except OSError as exc:
@@ -1284,8 +1304,6 @@ def wipe_free_space(
     en écrivant des zéros dans un fichier temporaire jusqu'à conserver au moins `reserve_bytes`.
     Le fichier temporaire est toujours supprimé en fin d'opération ou d'annulation.
     """
-    import shutil
-    import tempfile
     norm_drive = os.path.abspath(drive)
     if not os.path.exists(norm_drive):
         return 0, f"Lecteur ou dossier introuvable : {drive}"

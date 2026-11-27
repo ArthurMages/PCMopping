@@ -31,7 +31,7 @@ from pcmopping.core.audit import (
     prune_audit_logs,
 )
 from pcmopping.core.cleanup import clean_detected_item
-from pcmopping.core.config import AppConfig, DEFAULT_ENABLED_CATEGORIES
+from pcmopping.core.config import DEFAULT_ENABLED_CATEGORIES, AppConfig
 from pcmopping.core.enterprise_policy import ManagedPolicy, PolicyConfigurationError, load_managed_policy
 from pcmopping.core.quarantine import QuarantineError, expire_quarantined_items
 from pcmopping.core.scanner import (
@@ -50,7 +50,6 @@ from pcmopping.ui.theme import (
     attach_tree_scrollbars,
     bind_entry_with_var,
     card_kwargs,
-    checkbox_kwargs,
     get_theme_mode,
     load_ui_theme,
     optionmenu_kwargs,
