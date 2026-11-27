@@ -15,8 +15,23 @@ from typing import Any, Callable, Dict, List, Optional
 
 import customtkinter as ctk
 
+from pcmopping.core.audit import (
+    AuditLogError,
+    AuditRecordAfterOperationError,
+    append_audit_event,
+    audit_directory,
+    audited_operation,
+    read_recent_audit_events,
+)
 from pcmopping.core.config import get_backup_dir
 from pcmopping.core.disk_analyzer import TYPE_GROUPS, DiskAnalyzer, FolderNode
+from pcmopping.core.enterprise_policy import PolicyConfigurationError
+from pcmopping.core.quarantine import (
+    QuarantineError,
+    list_quarantined_items,
+    purge_quarantined_item,
+    restore_quarantined_item,
+)
 from pcmopping.core.registry_cleaner import RegistryCleaner, RegistryIssue
 from pcmopping.core.scanner import CATEGORIES, CATEGORY_MAP, get_local_drives, human_size
 from pcmopping.core.system_tools import (
@@ -73,6 +88,10 @@ try:
     HAS_SEND2TRASH = True
 except ImportError:
     HAS_SEND2TRASH = False
+
+
+def _audit_display_path(value: object) -> str:
+    return str(value or "—").replace("\r", " ").replace("\n", " ")
 
 
 def _px(app: Any, logical_px: int) -> int:
@@ -613,14 +632,21 @@ class RegistryPage(ctk.CTkFrame):
 
     def _refresh_btn(self):
         cnt = sum(1 for iss in self.reg_scanner.issues if iss.selected)
+        allowed = not self.app.managed_policy.disable_registry_cleaning
         self.clean_btn.configure(
-            state="normal" if cnt else "disabled",
+            state="normal" if cnt and allowed else "disabled",
             text=f"Corriger ({cnt} entrée(s))",
         )
 
     def _clean_selected(self):
         sel = [iss for iss in self.reg_scanner.issues if iss.selected]
         if not sel:
+            return
+        if self.app.managed_policy.disable_registry_cleaning:
+            messagebox.showwarning(
+                "Action restreinte",
+                "Le nettoyage du Registre est désactivé sur ce poste.",
+            )
             return
         backup = self.app.config_data.auto_backup_registry
         msg = f"Supprimer {len(sel)} entrée(s) orpheline(s) du Registre Windows ?"
@@ -629,7 +655,15 @@ class RegistryPage(ctk.CTkFrame):
         if not messagebox.askyesno("Nettoyage du Registre", msg):
             return
 
-        cleaned, errs, bpath = RegistryCleaner.clean_issues(sel, create_backup=backup)
+        try:
+            cleaned, errs, bpath = RegistryCleaner.clean_issues(
+                sel,
+                create_backup=backup,
+                policy=self.app.managed_policy,
+            )
+        except PolicyConfigurationError as exc:
+            messagebox.showwarning("Action restreinte", str(exc))
+            return
         self.app.config_data.add_history_entry(
             action_type="Registre Windows",
             deleted_count=cleaned,
@@ -1204,6 +1238,11 @@ class ToolsPage(ctk.CTkFrame):
             messagebox.showwarning("Cible invalide", "Sélectionnez un fichier ou dossier existant.")
             return
         passes = 1 if "1" in self.shred_passes_var.get() else (7 if "7" in self.shred_passes_var.get() else 3)
+        try:
+            self.app.managed_policy.check_deletion_mode(f"shred{passes}")
+        except PolicyConfigurationError as exc:
+            messagebox.showwarning("Action restreinte", str(exc))
+            return
         if not messagebox.askyesno(
             "Destruction irréversible",
             f"ATTENTION : '{target}' sera réécrit ({passes} passe(s)) puis détruit définitivement.\nAucune récupération ne sera possible.\n\nContinuer ?",
@@ -1218,7 +1257,30 @@ class ToolsPage(ctk.CTkFrame):
             def cb(cur, tot, fp):
                 self._dispatch_ui(lambda c=cur, t=tot, path=fp: (self.shred_pb.set(c / max(1, t)), self.shred_status.configure(text=f"Broyage {c}/{t} : {os.path.basename(path)}")))
 
-            deleted, freed, errs = shred_path(target, passes=passes, progress_cb=cb)
+            try:
+                deleted, freed, errs = audited_operation(
+                    "secure_shred",
+                    target,
+                    lambda: shred_path(target, passes=passes, progress_cb=cb),
+                    risk="high",
+                    details=f"{passes} passe(s)",
+                )
+            except AuditRecordAfterOperationError as exc:
+                deleted, freed, errs = exc.operation_result
+                errs = [*errs, str(exc)]
+            except (AuditLogError, OSError, RuntimeError) as exc:
+                deleted, freed, errs = 0, 0, [str(exc)]
+            if errs and deleted:
+                try:
+                    append_audit_event(
+                        "secure_shred",
+                        "partial",
+                        target_path=target,
+                        risk="high",
+                        details="; ".join(errs[:5]),
+                    )
+                except AuditLogError as exc:
+                    errs.append(f"Résultat partiel non inscrit dans le journal d'audit : {exc}")
             self.app.config_data.add_history_entry("Broyeur sécurisé", deleted, freed, len(errs), f"{passes} passe(s) — {os.path.basename(target)}")
             self._dispatch_ui(lambda: self._on_shred_done(deleted, freed, errs))
 
@@ -1241,6 +1303,11 @@ class ToolsPage(ctk.CTkFrame):
             self._wipe_cancel.set()
             self.wipe_status.configure(text="Annulation en cours et suppression du fichier temporaire…")
             return
+        try:
+            self.app.managed_policy.check_deletion_mode("free_space")
+        except PolicyConfigurationError as exc:
+            messagebox.showwarning("Action restreinte", str(exc))
+            return
         drv = self.wipe_drive_var.get().strip()
         if not drv or not os.path.exists(drv):
             messagebox.showwarning("Lecteur invalide", "Sélectionnez un lecteur existant.")
@@ -1260,7 +1327,19 @@ class ToolsPage(ctk.CTkFrame):
             def cb(cur, tot, msg):
                 self._dispatch_ui(lambda c=cur, t=tot, m=msg: (self.wipe_pb.set(c / max(1, t)), self.wipe_status.configure(text=f"{m} ({human_size(c)} / {human_size(t)})")))
 
-            written, msg = wipe_free_space(drv, cancel_event=self._wipe_cancel, progress_cb=cb)
+            try:
+                written, msg = audited_operation(
+                    "free_space_wipe",
+                    drv,
+                    lambda: wipe_free_space(drv, cancel_event=self._wipe_cancel, progress_cb=cb),
+                    risk="high",
+                    details="Effacement de l'espace libre uniquement",
+                )
+            except AuditRecordAfterOperationError as exc:
+                written, msg = exc.operation_result
+                msg = f"{msg} Le journal final n'a pas pu être écrit : {exc}"
+            except (AuditLogError, OSError, RuntimeError) as exc:
+                written, msg = 0, str(exc)
             self.app.config_data.add_history_entry("Effacement espace libre", 1 if written else 0, written, 0, drv)
             self._dispatch_ui(lambda: self._on_wipe_done(written, msg))
 
@@ -1425,6 +1504,8 @@ class SettingsPage(ctk.CTkFrame):
         self.unused_var = ctk.StringVar(value=str(cfg.unused_days))
         self.large_var = ctk.StringVar(value=str(cfg.large_file_mb))
         self.installer_var = ctk.StringVar(value=str(cfg.old_installer_days))
+        self.quarantine_retention_var = ctk.StringVar(value=str(cfg.quarantine_retention_days))
+        self.audit_retention_var = ctk.StringVar(value=str(cfg.audit_retention_days))
         self.dup_var = ctk.BooleanVar(value=cfg.detect_duplicates)
         self.empty_dir_var = ctk.BooleanVar(value=cfg.detect_empty_dirs)
         self.remnants_var = ctk.BooleanVar(value=cfg.detect_app_remnants)
@@ -1438,10 +1519,17 @@ class SettingsPage(ctk.CTkFrame):
                 ("Fichiers considérés inutilisés après (jours) :", self.unused_var),
                 ("Seuil des gros fichiers oubliés (Mo) :", self.large_var),
                 ("Anciens installateurs Téléchargements (jours) :", self.installer_var),
+                ("Rétention de la quarantaine (jours, 1–365) :", self.quarantine_retention_var),
+                ("Rétention du journal d'audit (jours, 1–365) :", self.audit_retention_var),
             ]
         ):
             ctk.CTkLabel(grid, text=lbl, font=FONTS["body"], text_color=COLORS["text_secondary"]).grid(row=r, column=0, sticky="w", pady=4)
-            ctk.CTkEntry(grid, textvariable=var, width=90, fg_color=COLORS["bg_input"], border_color=COLORS["border"], text_color=COLORS["text_primary"]).grid(row=r, column=1, padx=14, pady=4, sticky="w")
+            entry = ctk.CTkEntry(grid, textvariable=var, width=90, fg_color=COLORS["bg_input"], border_color=COLORS["border"], text_color=COLORS["text_primary"])
+            entry.grid(row=r, column=1, padx=14, pady=4, sticky="w")
+            if "quarantaine" in lbl.lower() and self.app.managed_policy.quarantine_retention_days is not None:
+                entry.configure(state="disabled")
+            if "audit" in lbl.lower() and self.app.managed_policy.audit_retention_days is not None:
+                entry.configure(state="disabled")
 
         for txt, var in [
             ("Détecter les doublons exacts par empreinte SHA-256", self.dup_var),
@@ -1453,6 +1541,41 @@ class SettingsPage(ctk.CTkFrame):
             ctk.CTkCheckBox(ti, text=txt, variable=var, font=FONTS["body"], **checkbox_kwargs(), command=self._save_settings).pack(anchor="w", pady=3)
 
         ctk.CTkButton(ti, text="Enregistrer les seuils", width=180, height=34, font=FONTS["small_bold"], corner_radius=7, **primary_btn_kwargs(), command=self._save_settings).pack(anchor="w", pady=(10, 0))
+
+        policy = self.app.managed_policy
+        if policy.configured or self.app.policy_error:
+            policy_card = ctk.CTkFrame(scroll, **card_kwargs(10))
+            policy_card.pack(fill="x", pady=(0, 14))
+            policy_inner = ctk.CTkFrame(policy_card, fg_color="transparent")
+            policy_inner.pack(fill="x", padx=18, pady=14)
+            ctk.CTkLabel(
+                policy_inner,
+                text="Restrictions système détectées",
+                font=FONTS["subheading"],
+                text_color=COLORS["text_primary"],
+            ).pack(anchor="w", pady=(0, 5))
+            policy_rules = []
+            if policy.require_quarantine:
+                policy_rules.append("quarantaine obligatoire")
+            if policy.disable_permanent_delete:
+                policy_rules.append("suppression définitive désactivée")
+            if policy.disable_secure_wipe:
+                policy_rules.append("broyage sécurisé désactivé")
+            if policy.disable_auto_clean:
+                policy_rules.append("nettoyage automatique désactivé")
+            if policy.disable_registry_cleaning:
+                policy_rules.append("nettoyage du Registre désactivé")
+            if policy.disabled_categories:
+                policy_rules.append(f"{len(policy.disabled_categories)} catégorie(s) de scan désactivée(s)")
+            notice = self.app.policy_error or ("Règles actives : " + ", ".join(policy_rules))
+            ctk.CTkLabel(
+                policy_inner,
+                text=notice,
+                font=FONTS["small"],
+                text_color=COLORS["text_secondary"],
+                justify="left",
+                wraplength=800,
+            ).pack(anchor="w")
 
         # ── Conseiller local ──
         ai_card = ctk.CTkFrame(scroll, **card_kwargs(10))
@@ -1513,7 +1636,10 @@ class SettingsPage(ctk.CTkFrame):
             v = ctk.BooleanVar(value=cfg.is_category_enabled(cat.id))
             self.cat_vars[cat.id] = v
             r_lbl = risk_meta.get(cat.risk, cat.risk)
-            ctk.CTkCheckBox(cell, text=f"{cat.name}  [{r_lbl}]", variable=v, font=FONTS["small_bold"], **checkbox_kwargs(), command=self._save_settings).pack(anchor="w")
+            checkbox = ctk.CTkCheckBox(cell, text=f"{cat.name}  [{r_lbl}]", variable=v, font=FONTS["small_bold"], **checkbox_kwargs(), command=self._save_settings)
+            checkbox.pack(anchor="w")
+            if cat.id in self.app.managed_policy.disabled_categories:
+                checkbox.configure(state="disabled")
             ctk.CTkLabel(cell, text=cat.description, font=FONTS["tiny"], text_color=COLORS["text_muted"], anchor="w", justify="left", wraplength=330).pack(anchor="w", padx=(28, 0), pady=(1, 0))
 
         # ── Exclusions ──
@@ -1564,6 +1690,12 @@ class SettingsPage(ctk.CTkFrame):
         )
 
     def _set_sched(self, enable: bool):
+        if enable and self.app.managed_policy.disable_auto_clean:
+            messagebox.showwarning(
+                "Action restreinte",
+                "Le nettoyage automatique est désactivé sur ce poste.",
+            )
+            return
         ok, msg = create_scheduled_task() if enable else delete_scheduled_task()
         self._refresh_sched_lbl()
         if not ok:
@@ -1585,23 +1717,34 @@ class SettingsPage(ctk.CTkFrame):
             cfg.old_installer_days = max(1, int(self.installer_var.get()))
         except ValueError:
             pass
+        try:
+            cfg.quarantine_retention_days = max(1, min(365, int(self.quarantine_retention_var.get())))
+        except ValueError:
+            pass
+        try:
+            cfg.audit_retention_days = max(1, min(365, int(self.audit_retention_var.get())))
+        except ValueError:
+            pass
         cfg.detect_duplicates = self.dup_var.get()
         cfg.detect_empty_dirs = self.empty_dir_var.get()
         cfg.detect_app_remnants = self.remnants_var.get()
         cfg.use_trash = self.trash_var.get()
         cfg.auto_backup_registry = self.reg_backup_var.get()
         for cid, var in self.cat_vars.items():
-            cfg.enabled_categories[cid] = var.get()
+            if cid not in self.app.managed_policy.disabled_categories:
+                cfg.enabled_categories[cid] = var.get()
         cfg.save()
 
     def _bulk_cats(self, state: bool):
-        for var in self.cat_vars.values():
-            var.set(state)
+        for cid, var in self.cat_vars.items():
+            if cid not in self.app.managed_policy.disabled_categories:
+                var.set(state)
         self._save_settings()
 
     def _safe_cats_only(self):
         for cid, var in self.cat_vars.items():
-            var.set(CATEGORY_MAP[cid].risk == "low")
+            if cid not in self.app.managed_policy.disabled_categories:
+                var.set(CATEGORY_MAP[cid].risk == "low")
         self._save_settings()
 
     def _render_exclusions(self):
@@ -1676,7 +1819,6 @@ class HistoryPage(ctk.CTkFrame):
 
         if not history:
             ctk.CTkLabel(scroll, text="Aucune opération enregistrée pour l'instant.", font=FONTS["body"], text_color=COLORS["text_muted"]).pack(anchor="w", pady=20)
-            return
 
         for entry in history:
             row = ctk.CTkFrame(scroll, **card_kwargs(10))
@@ -1703,7 +1845,273 @@ class HistoryPage(ctk.CTkFrame):
                 anchor="w",
             ).pack(side="left", fill="x", expand=True)
 
+        card = ctk.CTkFrame(scroll, **card_kwargs(10))
+        card.pack(fill="x", pady=(18, 8))
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=16, pady=12)
+        header = ctk.CTkFrame(inner, fg_color="transparent")
+        header.pack(fill="x")
+        ctk.CTkLabel(
+            header,
+            text="Journal d'audit local",
+            font=FONTS["subheading"],
+            text_color=COLORS["text_primary"],
+        ).pack(side="left")
+        ctk.CTkButton(
+            header,
+            text="Ouvrir le dossier",
+            width=132,
+            height=28,
+            font=FONTS["tiny"],
+            corner_radius=6,
+            **secondary_btn_kwargs(),
+            command=self._open_audit_folder,
+        ).pack(side="right")
+        audit_retention = (
+            self.app.managed_policy.audit_retention_days
+            or self.app.config_data.audit_retention_days
+        )
+        if self.app.audit_maintenance_error:
+            ctk.CTkLabel(
+                inner,
+                text=f"Erreur de rétention : {self.app.audit_maintenance_error}",
+                font=FONTS["small_bold"],
+                text_color=COLORS["text_primary"],
+                wraplength=820,
+            ).pack(anchor="w", pady=(0, 6))
+        ctk.CTkLabel(
+            inner,
+            text=(
+                f"Journal JSONL conservé {audit_retention} jours. Il contient les chemins complets des éléments traités "
+                "et reste sur cet ordinateur ; aucune donnée n'est transmise."
+            ),
+            font=FONTS["small"],
+            text_color=COLORS["text_secondary"],
+            justify="left",
+            wraplength=820,
+        ).pack(anchor="w", pady=(6, 8))
+        self.audit_text = ctk.CTkTextbox(
+            inner,
+            height=190,
+            fg_color=COLORS["bg_input"],
+            text_color=COLORS["text_secondary"],
+            border_width=1,
+            border_color=COLORS["border"],
+            font=FONTS["tiny"],
+        )
+        self.audit_text.pack(fill="x")
+        self._refresh_audit()
+
+    def _refresh_audit(self) -> None:
+        try:
+            events = read_recent_audit_events(limit=100)
+            lines = [
+                f"{event.get('timestamp_utc', '—')}  |  {event.get('result', '—')}  |  "
+                f"{event.get('action', '—')}  |  {_audit_display_path(event.get('target_path'))}"
+                for event in events
+            ]
+            content = "\n".join(lines) if lines else "Aucun événement d'audit pour le moment."
+        except AuditLogError as exc:
+            content = f"Impossible de lire le journal d'audit : {exc}"
+        self.audit_text.configure(state="normal")
+        self.audit_text.delete("1.0", "end")
+        self.audit_text.insert("1.0", content)
+        self.audit_text.configure(state="disabled")
+
+    def _open_audit_folder(self) -> None:
+        try:
+            open_in_explorer(audit_directory())
+        except (AuditLogError, OSError) as exc:
+            messagebox.showerror("Journal d'audit", str(exc))
+
     def _clear_history(self):
         self.app.config_data.history = []
         self.app.config_data.save()
         self.app.show_page("history")
+
+
+class QuarantinePage(ctk.CTkFrame):
+    """Review, restore, or explicitly purge locally quarantined items."""
+
+    def __init__(self, parent, app: Any):
+        super().__init__(parent, fg_color="transparent")
+        self.app = app
+        self._build()
+
+    def _build(self) -> None:
+        scroll = ctk.CTkScrollableFrame(
+            self,
+            fg_color="transparent",
+            scrollbar_button_color=COLORS["scrollbar"],
+            scrollbar_button_hover_color=COLORS["text_muted"],
+        )
+        scroll.pack(fill="both", expand=True, padx=28, pady=18)
+
+        header = ctk.CTkFrame(scroll, fg_color="transparent")
+        header.pack(fill="x", pady=(4, 8))
+        ctk.CTkLabel(
+            header,
+            text="Quarantaine PCMopping",
+            font=FONTS["heading"],
+            text_color=COLORS["text_primary"],
+        ).pack(side="left")
+        ctk.CTkButton(
+            header,
+            text="Actualiser",
+            width=100,
+            height=30,
+            font=FONTS["tiny"],
+            corner_radius=6,
+            **secondary_btn_kwargs(),
+            command=self._refresh,
+        ).pack(side="right")
+        ctk.CTkLabel(
+            scroll,
+            text=(
+                "Les éléments sont déplacés sur le même volume, sans copie de leur contenu. "
+                "La restauration remet le fichier à son chemin d'origine et refuse tout écrasement."
+            ),
+            font=FONTS["small"],
+            text_color=COLORS["text_secondary"],
+            justify="left",
+            wraplength=850,
+        ).pack(anchor="w", pady=(0, 10))
+        self.status_label = ctk.CTkLabel(
+            scroll,
+            text="",
+            font=FONTS["small"],
+            text_color=COLORS["text_muted"],
+            justify="left",
+            wraplength=850,
+        )
+        self.status_label.pack(anchor="w", pady=(0, 8))
+        self.items_frame = ctk.CTkFrame(scroll, fg_color="transparent")
+        self.items_frame.pack(fill="both", expand=True)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        for child in self.items_frame.winfo_children():
+            child.destroy()
+        try:
+            items = list_quarantined_items()
+        except (AuditLogError, QuarantineError, OSError) as exc:
+            self.status_label.configure(
+                text=f"Impossible de lire la quarantaine : {exc}",
+                text_color=COLORS["text_primary"],
+            )
+            return
+
+        notices = []
+        if self.app.quarantine_expired_count:
+            notices.append(f"{self.app.quarantine_expired_count} élément(s) supprimé(s) automatiquement après expiration.")
+        if self.app.quarantine_maintenance_errors:
+            notices.append(
+                f"Échec(s) de rétention : {'; '.join(self.app.quarantine_maintenance_errors[:3])}"
+            )
+        if self.app.audit_maintenance_error:
+            notices.append(f"Journal d'audit : {self.app.audit_maintenance_error}")
+        if self.app.policy_error:
+            notices.append(f"Politique machine invalide, règles de sécurité renforcées : {self.app.policy_error}")
+        status = f"{len(items)} élément(s) en quarantaine"
+        if notices:
+            status += "\n" + "\n".join(notices)
+        self.status_label.configure(text=status, text_color=COLORS["text_secondary"])
+
+        if not items:
+            ctk.CTkLabel(
+                self.items_frame,
+                text="La quarantaine est vide.",
+                font=FONTS["body"],
+                text_color=COLORS["text_muted"],
+            ).pack(anchor="w", pady=20)
+            return
+
+        purge_disabled = (
+            self.app.managed_policy.disable_permanent_delete
+            or self.app.managed_policy.require_quarantine
+        )
+        for item in items:
+            card = ctk.CTkFrame(self.items_frame, **card_kwargs(10))
+            card.pack(fill="x", pady=4)
+            content = ctk.CTkFrame(card, fg_color="transparent")
+            content.pack(fill="x", padx=14, pady=10)
+            action_row = ctk.CTkFrame(content, fg_color="transparent")
+            action_row.pack(side="right", padx=(12, 0))
+            ctk.CTkButton(
+                action_row,
+                text="Restaurer",
+                width=90,
+                height=28,
+                font=FONTS["tiny"],
+                corner_radius=6,
+                **primary_btn_kwargs(),
+                command=lambda item_id=item.item_id: self._restore(item_id),
+            ).pack(side="left", padx=3)
+            ctk.CTkButton(
+                action_row,
+                text="Supprimer",
+                width=90,
+                height=28,
+                font=FONTS["tiny"],
+                corner_radius=6,
+                state="disabled" if purge_disabled else "normal",
+                **secondary_btn_kwargs(),
+                command=lambda item_id=item.item_id: self._purge(item_id),
+            ).pack(side="left", padx=3)
+            ctk.CTkLabel(
+                content,
+                text=f"{item.filename}  •  {item.category_id}  •  {human_size(item.size)}  •  risque {item.risk}",
+                font=FONTS["small_bold"],
+                text_color=COLORS["text_primary"],
+                anchor="w",
+            ).pack(side="left", fill="x", expand=True)
+            ctk.CTkLabel(
+                content,
+                text=f"Origine : {item.original_path}\nMis en quarantaine : {item.quarantined_at}  •  Expire : {item.expires_at}",
+                font=FONTS["tiny"],
+                text_color=COLORS["text_muted"],
+                anchor="w",
+                justify="left",
+                wraplength=860,
+            ).pack(anchor="w", fill="x", pady=(5, 0))
+
+    def _restore(self, item_id: str) -> None:
+        try:
+            destination = restore_quarantined_item(item_id)
+        except AuditRecordAfterOperationError as exc:
+            messagebox.showwarning(
+                "Restauré, journal incomplet",
+                f"L'élément a été restauré, mais le résultat n'a pas pu être journalisé :\n{exc}",
+            )
+            self._refresh()
+            return
+        except (AuditLogError, QuarantineError, OSError) as exc:
+            messagebox.showerror("Restauration impossible", str(exc))
+            return
+        messagebox.showinfo("Élément restauré", f"L'élément a été restauré ici :\n{destination}")
+        self._refresh()
+
+    def _purge(self, item_id: str) -> None:
+        try:
+            self.app.managed_policy.check_deletion_mode("permanent")
+        except PolicyConfigurationError as exc:
+            messagebox.showwarning("Action restreinte", str(exc))
+            return
+        if not messagebox.askyesno(
+            "Suppression définitive",
+            "Supprimer définitivement cet élément de la quarantaine ? Cette action est irréversible.",
+        ):
+            return
+        try:
+            purge_quarantined_item(item_id, policy=self.app.managed_policy)
+        except AuditRecordAfterOperationError as exc:
+            messagebox.showwarning(
+                "Supprimé, journal incomplet",
+                f"L'élément a été supprimé, mais le résultat n'a pas pu être journalisé :\n{exc}",
+            )
+            self._refresh()
+            return
+        except (AuditLogError, QuarantineError, OSError) as exc:
+            messagebox.showerror("Suppression impossible", str(exc))
+            return
+        self._refresh()

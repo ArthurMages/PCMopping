@@ -6,6 +6,8 @@ une sauvegarde .reg (Windows Registry Editor Version 5.00) avant toute suppressi
 
 import os
 import re
+import secrets
+import tempfile
 import threading
 import time
 import winreg
@@ -13,7 +15,13 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+from pcmopping.core.audit import (
+    AuditLogError,
+    AuditRecordAfterOperationError,
+    audited_operation,
+)
 from pcmopping.core.config import get_backup_dir
+from pcmopping.core.enterprise_policy import ManagedPolicy, PolicyConfigurationError, load_managed_policy
 
 _QUOTED_TOKEN_RE = re.compile(r'^\s*"([^"\r\n]+)"(.*)$')
 _UNQUOTED_EXE_RE = re.compile(
@@ -265,6 +273,57 @@ def _is_protected_registry_target(issue: RegistryIssue) -> bool:
     return False
 
 
+def _is_allowed_registry_target(issue: RegistryIssue) -> bool:
+    """Restrict deletions to the specific registry locations scanned by PCMopping."""
+    if issue.hive not in HIVE_NAMES or issue.hive_name != HIVE_NAMES[issue.hive]:
+        return False
+    if issue.wow64_flag not in {0, winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY}:
+        return False
+    if issue.hive == winreg.HKEY_CURRENT_USER and issue.wow64_flag != 0:
+        return False
+
+    subkey = (issue.subkey or "").replace("/", "\\").strip("\\").casefold()
+    exact_value_roots = {
+        "Démarrage fantôme": (
+            winreg.HKEY_CURRENT_USER,
+            r"software\microsoft\windows\currentversion\run",
+        ),
+        "Cache MUI obsolète": (
+            winreg.HKEY_CURRENT_USER,
+            r"software\classes\local settings\software\microsoft\windows\shell\muicache",
+        ),
+        "DLL partagée absente": (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"software\microsoft\windows\currentversion\shareddlls",
+        ),
+        "Historique Exécuter (Win+R)": (
+            winreg.HKEY_CURRENT_USER,
+            r"software\microsoft\windows\currentversion\explorer\runmru",
+        ),
+        "Chemins tapés Explorateur": (
+            winreg.HKEY_CURRENT_USER,
+            r"software\microsoft\windows\currentversion\explorer\typedpaths",
+        ),
+    }
+    if issue.category in exact_value_roots:
+        hive, root = exact_value_roots[issue.category]
+        return issue.hive == hive and subkey == root and issue.value_name is not None
+
+    child_key_roots = {
+        "Désinstallation orpheline": r"software\microsoft\windows\currentversion\uninstall",
+        "App Path invalide": r"software\microsoft\windows\currentversion\app paths",
+    }
+    root = child_key_roots.get(issue.category)
+    if root is None:
+        return False
+    return (
+        issue.hive in {winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE}
+        and issue.value_name is None
+        and subkey.startswith(root + "\\")
+        and len(subkey.split("\\")) == len(root.split("\\")) + 1
+    )
+
+
 def _is_missing_local_file(path: Optional[str], wow64_flag: int = 0) -> bool:
     if not path:
         return False
@@ -360,8 +419,8 @@ def export_reg_backup(issues: List[RegistryIssue]) -> Optional[str]:
     if not issues or os.name != "nt":
         return None
     bdir = get_backup_dir()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out_path = os.path.join(bdir, f"registry_backup_{stamp}.reg")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    out_path = os.path.join(bdir, f"registry_backup_{stamp}_{secrets.token_hex(3)}.reg")
 
     lines = ["Windows Registry Editor Version 5.00", ""]
     exported_keys = set()
@@ -395,8 +454,20 @@ def export_reg_backup(issues: List[RegistryIssue]) -> Optional[str]:
     if len(lines) <= 2:
         return None
 
-    with open(out_path, "w", encoding="utf-16", newline="") as f:
-        f.write("\r\n".join(lines) + "\r\n")
+    tmp_fd, tmp_path = tempfile.mkstemp(prefix=".regbak-", suffix=".tmp", dir=bdir)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-16", newline="") as f:
+            f.write("\r\n".join(lines) + "\r\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
     return out_path
 
 
@@ -742,12 +813,21 @@ class RegistryCleaner:
                 pass
 
     @staticmethod
-    def clean_issues(issues: List[RegistryIssue], create_backup: bool = True) -> Tuple[int, List[str], Optional[str]]:
+    def clean_issues(
+        issues: List[RegistryIssue],
+        create_backup: bool = True,
+        policy: Optional[ManagedPolicy] = None,
+    ) -> Tuple[int, List[str], Optional[str]]:
         """Supprime les entrées sélectionnées après sauvegarde .reg automatique."""
+        active_policy = policy or load_managed_policy()
+        if active_policy.disable_registry_cleaning:
+            raise PolicyConfigurationError("Le nettoyage du Registre est désactivé sur ce poste.")
         safe_issues: List[RegistryIssue] = []
         errors: List[str] = []
         for issue in issues:
-            if _is_protected_registry_target(issue):
+            if not _is_allowed_registry_target(issue):
+                errors.append(f"{issue.full_key_path} : cible hors du périmètre de nettoyage autorisé")
+            elif _is_protected_registry_target(issue):
                 errors.append(f"{issue.full_key_path} : Clé système protégée")
             else:
                 safe_issues.append(issue)
@@ -755,8 +835,13 @@ class RegistryCleaner:
         backup_path: Optional[str] = None
         if create_backup and safe_issues:
             try:
-                backup_path = export_reg_backup(safe_issues)
-            except OSError as exc:
+                backup_path = audited_operation(
+                    "registry_backup",
+                    get_backup_dir(),
+                    lambda: export_reg_backup(safe_issues),
+                    details=f"{len(safe_issues)} entrée(s)",
+                )
+            except (AuditLogError, OSError) as exc:
                 errors.append(f"Sauvegarde .reg impossible (suppression annulée) : {exc}")
                 return 0, errors, None
 
@@ -764,12 +849,26 @@ class RegistryCleaner:
         for issue in safe_issues:
             access = winreg.KEY_SET_VALUE | winreg.KEY_READ | issue.wow64_flag
             try:
-                if issue.value_name is None:
-                    _delete_key_tree(issue.hive, issue.subkey, issue.wow64_flag)
-                else:
-                    with winreg.OpenKey(issue.hive, issue.subkey, 0, access) as key:
-                        winreg.DeleteValue(key, issue.value_name)
+                def delete_issue() -> None:
+                    if issue.value_name is None:
+                        _delete_key_tree(issue.hive, issue.subkey, issue.wow64_flag)
+                    else:
+                        with winreg.OpenKey(issue.hive, issue.subkey, 0, access) as key:
+                            winreg.DeleteValue(key, issue.value_name)
+
+                audited_operation(
+                    "registry_delete",
+                    issue.full_key_path,
+                    delete_issue,
+                    risk=issue.risk,
+                    details=issue.reason,
+                )
                 cleaned += 1
+            except AuditRecordAfterOperationError as exc:
+                cleaned += 1
+                errors.append(f"{issue.full_key_path} : entrée supprimée, journal incomplet ({exc})")
+            except AuditLogError as exc:
+                errors.append(f"{issue.full_key_path} : suppression annulée, audit indisponible ({exc})")
             except PermissionError:
                 errors.append(f"{issue.full_key_path} : Droits administrateur requis")
             except OSError as exc:

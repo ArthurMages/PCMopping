@@ -6,26 +6,49 @@ Suite de tests automatisés pour PCMopping :
   - Nettoyeur de Registre (détection fichiers absents & formatage)
   - Broyeur sécurisé, effacement espace libre, specs système & énumérations
   - Mode CLI --auto-clean sur répertoire temporaire isolé
-  - Thème monochrome Sombre / Clair & Interface graphique (8 pages + 6 onglets Outils)
+  - Thème monochrome Sombre / Clair & Interface graphique (9 pages + 6 onglets Outils)
 """
 
+import json
 import os
 import struct
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pcmopping
 from main import _run_auto_clean
 from pcmopping.core.ai_advisor import advise_file
+from pcmopping.core.audit import AuditLogError, read_recent_audit_events
+from pcmopping.core.cleanup import clean_detected_item
 from pcmopping.core.config import AppConfig
 from pcmopping.core.disk_analyzer import DiskAnalyzer
+from pcmopping.core.enterprise_policy import ManagedPolicy, PolicyConfigurationError
+from pcmopping.core.installer_ops import (
+    APP_EXE_NAME,
+    extract_payload_zip,
+    install_pcmopping,
+    uninstall_pcmopping,
+    validate_install_dir,
+)
 from pcmopping.core.lnk_parser import is_broken_shortcut, resolve_lnk_target
+from pcmopping.core.quarantine import (
+    QuarantineError,
+    expire_quarantined_items,
+    list_quarantined_items,
+    purge_quarantined_item,
+    restore_quarantined_item,
+)
 from pcmopping.core.registry_cleaner import _extract_local_target, _format_reg_value
 from pcmopping.core.scanner import CATEGORIES, DetectedFile, Scanner, human_size
+from pcmopping.core.shortcuts import create_shortcut
 from pcmopping.core.system_tools import (
     _resolve_root_entrypoint,
     get_browser_extensions,
@@ -35,6 +58,8 @@ from pcmopping.core.system_tools import (
     get_scheduled_tasks_list,
     get_startup_items,
     get_system_specs,
+    parse_uninstall_command,
+    set_scheduled_task_enabled,
     shred_path,
     wipe_free_space,
 )
@@ -261,7 +286,7 @@ class TestPCMopping(unittest.TestCase):
             self.assertGreaterEqual(written, 0)
             self.assertIsInstance(msg, str)
 
-        self.assertEqual(pcmopping.__version__, "1.0.0")
+        self.assertEqual(pcmopping.__version__, "1.1.0")
         self.assertEqual(pcmopping.__app_name__, "PCMopping")
         root_main = _resolve_root_entrypoint()
         self.assertIsNotNone(root_main)
@@ -280,6 +305,177 @@ class TestPCMopping(unittest.TestCase):
         self.assertIsInstance(get_scheduled_tasks_list(include_microsoft=False), list)
         self.assertIsInstance(get_scheduled_task_status(), bool)
 
+    def test_quarantine_restores_content_and_audits_the_operation(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            source = os.path.join(tmp, "cache.tmp")
+            with open(source, "wb") as stream:
+                stream.write(b"temporary content")
+            detected = self._make_detected_file(source, "system_temp")
+
+            result = clean_detected_item(
+                detected,
+                "quarantine",
+                ManagedPolicy(),
+                retention_days=90,
+            )
+
+            self.assertFalse(os.path.exists(source))
+            self.assertIsNotNone(result.quarantined_item)
+            self.assertTrue(os.path.isfile(result.quarantined_item.payload_path))
+            self.assertEqual(result.bytes_freed, 0)
+            self.assertEqual(len(list_quarantined_items()), 1)
+
+            restored_path = restore_quarantined_item(result.quarantined_item.item_id)
+            with open(restored_path, "rb") as stream:
+                self.assertEqual(stream.read(), b"temporary content")
+            self.assertEqual(list_quarantined_items(), [])
+            actions = [event["action"] for event in read_recent_audit_events()]
+            self.assertIn("quarantine", actions)
+            self.assertIn("quarantine_restore", actions)
+
+    def test_quarantine_expiry_purges_only_after_retention(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            source = os.path.join(tmp, "expired.tmp")
+            with open(source, "wb") as stream:
+                stream.write(b"expired")
+            item = self._make_detected_file(source, "system_temp")
+            result = clean_detected_item(item, "quarantine", ManagedPolicy(), retention_days=1)
+            quarantined = result.quarantined_item
+            self.assertIsNotNone(quarantined)
+            quarantined_at = datetime.fromisoformat(quarantined.quarantined_at.replace("Z", "+00:00"))
+
+            count, errors = expire_quarantined_items(
+                1,
+                now=quarantined_at + timedelta(days=1, seconds=1),
+                policy=ManagedPolicy(),
+            )
+
+            self.assertEqual((count, errors), (1, []))
+            self.assertFalse(os.path.lexists(quarantined.payload_path))
+            self.assertEqual(list_quarantined_items(), [])
+
+    def test_quarantine_purge_obeys_permanent_delete_policy(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            source = os.path.join(tmp, "protected.tmp")
+            with open(source, "wb") as stream:
+                stream.write(b"keep until policy allows purge")
+            result = clean_detected_item(
+                self._make_detected_file(source, "system_temp"),
+                "quarantine",
+                ManagedPolicy(),
+                retention_days=1,
+            )
+            quarantined = result.quarantined_item
+            self.assertIsNotNone(quarantined)
+
+            with self.assertRaises(PolicyConfigurationError):
+                purge_quarantined_item(
+                    quarantined.item_id,
+                    policy=ManagedPolicy(disable_permanent_delete=True),
+                )
+            count, errors = expire_quarantined_items(
+                1,
+                now=datetime.fromisoformat(quarantined.quarantined_at.replace("Z", "+00:00")) + timedelta(days=2),
+                policy=ManagedPolicy(disable_permanent_delete=True),
+            )
+
+            self.assertEqual(count, 0)
+            self.assertTrue(errors)
+            self.assertTrue(os.path.isfile(quarantined.payload_path))
+
+    def test_quarantine_refuses_reparse_points_in_manifest_paths(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            redirected_parent = os.path.join(tmp, "redirected")
+            target = os.path.join(tmp, "target")
+            os.makedirs(redirected_parent)
+            os.makedirs(target)
+            item_id = "0123456789abcdef0123456789abcdef"
+            redirected_item = os.path.join(target, item_id)
+            os.makedirs(redirected_item)
+            victim = os.path.join(redirected_item, "important.txt")
+            with open(victim, "w", encoding="utf-8") as stream:
+                stream.write("must remain untouched")
+
+            link_path = os.path.join(redirected_parent, ".PCMoppingQuarantine")
+            if os.name != "nt":
+                self.skipTest("Les jonctions Windows ne sont testées que sous Windows.")
+            junction = subprocess.run(
+                ["cmd.exe", "/c", f'mklink /J "{link_path}" "{target}"'],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if junction.returncode:
+                self.skipTest(f"Les jonctions de répertoire ne sont pas disponibles : {junction.stderr or junction.stdout}")
+
+            manifest_dir = os.path.join(tmp, "PCMopping", "Quarantine", "metadata")
+            os.makedirs(manifest_dir, exist_ok=True)
+            manifest_path = os.path.join(manifest_dir, f"{item_id}.json")
+            with open(manifest_path, "w", encoding="utf-8") as stream:
+                json.dump(
+                    {
+                        "schema_version": 1,
+                        "item_id": item_id,
+                        "original_path": os.path.join(redirected_parent, "important.txt"),
+                        "category_id": "system_temp",
+                        "risk": "low",
+                        "size": os.path.getsize(victim),
+                        "quarantined_at": "2026-01-01T00:00:00Z",
+                        "expires_at": "2026-04-01T00:00:00Z",
+                        "state": "quarantined",
+                    },
+                    stream,
+                )
+
+            with self.assertRaises(QuarantineError):
+                purge_quarantined_item(item_id, policy=ManagedPolicy())
+            self.assertTrue(os.path.isfile(victim))
+
+    def test_quarantine_restore_never_overwrites_a_new_file(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+            source = os.path.join(tmp, "conflict.tmp")
+            with open(source, "wb") as stream:
+                stream.write(b"original")
+            result = clean_detected_item(
+                self._make_detected_file(source, "system_temp"),
+                "quarantine",
+                ManagedPolicy(),
+                retention_days=90,
+            )
+            with open(source, "wb") as stream:
+                stream.write(b"new")
+
+            with self.assertRaises(FileExistsError):
+                restore_quarantined_item(result.quarantined_item.item_id)
+
+            with open(source, "rb") as stream:
+                self.assertEqual(stream.read(), b"new")
+            self.assertTrue(os.path.isfile(result.quarantined_item.payload_path))
+
+    def test_audit_failure_blocks_permanent_file_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "keep.tmp")
+            with open(source, "wb") as stream:
+                stream.write(b"must remain")
+            detected = self._make_detected_file(source, "system_temp")
+
+            with patch("pcmopping.core.audit.audit_directory", side_effect=AuditLogError("disk unavailable")):
+                with self.assertRaises(AuditLogError):
+                    clean_detected_item(
+                        detected,
+                        "permanent",
+                        ManagedPolicy(),
+                        retention_days=90,
+                    )
+
+            self.assertTrue(os.path.isfile(source))
+
+    def test_managed_policy_blocks_irreversible_cleanup_modes(self):
+        policy = ManagedPolicy(require_quarantine=True)
+        with self.assertRaises(PolicyConfigurationError):
+            policy.check_deletion_mode("permanent")
+        policy.check_deletion_mode("quarantine")
+
     def test_auto_clean_isolated_temp(self):
         with tempfile.TemporaryDirectory() as tmp:
             f_low = os.path.join(tmp, "auto_clean_me.tmp")
@@ -291,7 +487,8 @@ class TestPCMopping(unittest.TestCase):
 
             cfg = AppConfig(use_trash=False, detect_empty_dirs=False, detect_duplicates=False)
             cfg.save = lambda: None  # Ne pas écrire la config utilisateur pendant le test
-            rc = _run_auto_clean(config=cfg, mode="custom", custom_paths=[tmp])
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp}):
+                rc = _run_auto_clean(config=cfg, mode="custom", custom_paths=[tmp])
             self.assertEqual(rc, 0)
             self.assertFalse(os.path.exists(f_low))
             self.assertTrue(os.path.exists(f_med))
@@ -305,6 +502,9 @@ class TestPCMopping(unittest.TestCase):
 
         orig_theme = get_theme_mode()
         with tempfile.TemporaryDirectory() as tmp:
+            patcher = patch.dict(os.environ, {"LOCALAPPDATA": tmp, "APPDATA": tmp})
+            patcher.start()
+            self.addCleanup(patcher.stop)
             f_del = os.path.join(tmp, "remove_me.tmp")
             f_keep = os.path.join(tmp, "keep_me.bak")
             with open(f_del, "wb") as f:
@@ -320,7 +520,7 @@ class TestPCMopping(unittest.TestCase):
             app = PCMoppingApp()
             app.withdraw()
             app.scanner = scanner
-            for page in ("home", "scan", "results", "disk", "registry", "tools", "settings", "history"):
+            for page in ("home", "scan", "results", "disk", "registry", "tools", "quarantine", "settings", "history"):
                 app.show_page(page)
                 app.update_idletasks()
 
@@ -354,6 +554,167 @@ class TestPCMopping(unittest.TestCase):
             self.assertFalse(os.path.exists(f_del))
             self.assertTrue(os.path.exists(f_keep))
             app.destroy()
+            patcher.stop()
+            set_theme_mode(orig_theme)
+
+    def test_shortcuts_roundtrip_and_broken_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = os.path.join(tmp, "PCMopping.exe")
+            with open(exe, "wb") as f:
+                f.write(b"MZ")
+            lnk = os.path.join(tmp, "links", "PCMopping.lnk")
+            create_shortcut(lnk, exe, arguments="--uninstall", description="Test shortcut")
+            self.assertTrue(os.path.isfile(lnk))
+            target, is_virt = resolve_lnk_target(lnk)
+            self.assertFalse(is_virt)
+            self.assertEqual(os.path.normcase(target), os.path.normcase(exe))
+            self.assertFalse(is_broken_shortcut(lnk)[0])
+            os.remove(exe)
+            self.assertTrue(is_broken_shortcut(lnk)[0])
+
+    def test_installer_validation_extract_install_and_uninstall_isolated(self):
+        self.assertFalse(validate_install_dir("")[0])
+        self.assertFalse(validate_install_dir("C:\\")[0])
+        self.assertFalse(validate_install_dir(os.environ.get("WINDIR", r"C:\Windows"))[0])
+        self.assertFalse(validate_install_dir("relative_dir")[0])
+        self.assertFalse(validate_install_dir(r"\\server\share\PCMopping")[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            non_empty = os.path.join(tmp, "OtherFolder")
+            os.makedirs(non_empty)
+            with open(os.path.join(non_empty, "unrelated.txt"), "w", encoding="utf-8") as f:
+                f.write("keep me")
+            self.assertFalse(validate_install_dir(non_empty)[0])
+
+            bad_zip = os.path.join(tmp, "bad.zip")
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.txt", "pwned")
+            with self.assertRaises(ValueError):
+                extract_payload_zip(bad_zip, os.path.join(tmp, "ZipTarget"))
+
+            good_zip = os.path.join(tmp, "payload.zip")
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr(APP_EXE_NAME, b"MZ-MOCK")
+                zf.writestr("_internal/readme.txt", "ok")
+
+            install_dir = os.path.join(tmp, "CustomDir", "PCMopping")
+            desktop_dir = os.path.join(tmp, "Desktop")
+            start_menu_dir = os.path.join(tmp, "StartMenuPrograms")
+            user_data_dir = os.path.join(tmp, "UserData", "PCMopping")
+            os.makedirs(user_data_dir)
+            with open(os.path.join(user_data_dir, "config.json"), "w", encoding="utf-8") as f:
+                f.write("{}")
+
+            self.assertTrue(validate_install_dir(install_dir)[0])
+            res = install_pcmopping(
+                install_dir,
+                good_zip,
+                create_desktop_shortcut=True,
+                create_start_menu_shortcut=True,
+                desktop_dir=desktop_dir,
+                start_menu_dir=start_menu_dir,
+                register_windows_uninstall=False,
+            )
+            self.assertEqual(res.files_extracted, 2)
+            self.assertTrue(os.path.isfile(res.exe_path))
+            self.assertIsNotNone(res.desktop_shortcut_path)
+            self.assertTrue(os.path.isfile(res.desktop_shortcut_path))
+            self.assertIsNotNone(res.start_menu_shortcut_path)
+            self.assertTrue(os.path.isfile(res.start_menu_shortcut_path))
+            self.assertTrue(
+                os.path.isfile(os.path.join(start_menu_dir, "PCMopping", "Désinstaller PCMopping.lnk"))
+            )
+            desk_target, _ = resolve_lnk_target(res.desktop_shortcut_path)
+            self.assertEqual(os.path.normcase(desk_target), os.path.normcase(res.exe_path))
+
+            ok_uninst, _ = uninstall_pcmopping(
+                install_dir,
+                remove_user_data=True,
+                schedule_self_delete=False,
+                desktop_dir=desktop_dir,
+                start_menu_dir=start_menu_dir,
+                user_data_dirs=[user_data_dir],
+            )
+            self.assertTrue(ok_uninst)
+            self.assertFalse(os.path.exists(install_dir))
+            self.assertFalse(os.path.exists(res.desktop_shortcut_path))
+            self.assertFalse(os.path.exists(res.start_menu_shortcut_path))
+            self.assertFalse(os.path.exists(user_data_dir))
+
+    def test_security_hardening_csv_uninstaller_and_tasks(self):
+        from pcmopping.ui.app import sanitize_csv_cell
+
+        for payload in ("=1+1", "+cmd|' /C calc'!A0", "-2+3", "@SUM(1,1)", "\t=cmd", "\r+cmd"):
+            self.assertEqual(sanitize_csv_cell(payload), "'" + payload)
+        self.assertEqual(sanitize_csv_cell("normal_file.tmp"), "normal_file.tmp")
+        self.assertEqual(sanitize_csv_cell(4096), 4096)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = os.path.join(tmp, "Program Files", "My App")
+            os.makedirs(app_dir)
+            uninst_exe = os.path.join(app_dir, "unins000.exe")
+            with open(uninst_exe, "wb") as f:
+                f.write(b"MZ")
+
+            exe_u, cmd_u = parse_uninstall_command(f"{uninst_exe} /SILENT /NORESTART")
+            self.assertEqual(os.path.normcase(exe_u or ""), os.path.normcase(uninst_exe))
+            self.assertEqual(cmd_u, f'"{os.path.abspath(uninst_exe)}" /SILENT /NORESTART')
+
+            exe_q, _ = parse_uninstall_command(f'"{uninst_exe}" /S')
+            self.assertEqual(os.path.normcase(exe_q or ""), os.path.normcase(uninst_exe))
+
+            self.assertEqual(parse_uninstall_command("https://example.com/uninstall")[0], None)
+            self.assertEqual(parse_uninstall_command(r"C:\DoesNotExist\uninst.exe /S")[0], None)
+
+        self.assertFalse(set_scheduled_task_enabled("missing_leading_slash", True)[0])
+
+    def test_ai_advisor_extensions_and_old_installers(self):
+        now = 2_000_000_000.0
+        env_item = self._make_detected_file(
+            r"C:\Temp\app\.env",
+            "system_temp",
+            risk="low",
+            modified=now - 10 * 86_400,
+        )
+        self.assertEqual(advise_file(env_item, now=now).verdict, "Important — Conserver")
+
+        old_setup = self._make_detected_file(
+            r"C:\Users\demo\Downloads\setup_tool.exe",
+            "installer_cache",
+            risk="low",
+            modified=now - 60 * 86_400,
+        )
+        self.assertEqual(advise_file(old_setup, now=now).verdict, "Probablement inutile")
+
+    def test_setup_and_uninstall_wizard_ui_smoke(self):
+        from pcmopping.ui.setup_wizard import SetupWizardApp, UninstallWizardApp
+        from pcmopping.ui.theme import COLORS, get_theme_mode, set_theme_mode
+
+        orig_theme = get_theme_mode()
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_target = os.path.join(tmp, "Apps", "PCMopping")
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "APPDATA": tmp}, clear=False):
+                setup = SetupWizardApp(payload_zip="", initial_install_dir=custom_target)
+                setup.update()
+                self.assertEqual(setup.install_dir_var.get(), custom_target)
+                self.assertTrue(setup.desktop_shortcut_var.get())
+                self.assertTrue(setup.start_menu_shortcut_var.get())
+
+                setup._toggle_theme()
+                setup.update()
+                toggled_bg = COLORS["bg_dark"]
+                setup._toggle_theme()
+                setup.update()
+                self.assertNotEqual(toggled_bg, COLORS["bg_dark"])
+                self.assertEqual(setup.install_dir_var.get(), custom_target)
+                setup.destroy()
+
+                os.makedirs(custom_target, exist_ok=True)
+                uninst = UninstallWizardApp(custom_target)
+                uninst.update()
+                uninst._toggle_theme()
+                uninst.update()
+                uninst.destroy()
             set_theme_mode(orig_theme)
 
 

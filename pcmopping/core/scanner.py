@@ -324,6 +324,7 @@ _SKIP_DIR_NAMES_LOWER = {
     ".azure",
     ".password-store",
     ".docker",
+    ".pcmoppingquarantine",
     "node_modules",
     ".conda",
     ".rustup",
@@ -1777,8 +1778,10 @@ class Scanner:
         if self._is_excluded(norm, excluded_prefixes) or self._is_protected(norm):
             return False
 
-        dir_name_lower = os.path.basename(norm)
-        if depth > 0 and dir_name_lower in _SKIP_DIR_NAMES_LOWER:
+        dir_name_lower = os.path.basename(norm).casefold()
+        if dir_name_lower in _SKIP_DIR_NAMES_LOWER and (
+            depth > 0 or dir_name_lower == ".pcmoppingquarantine"
+        ):
             return False
 
         if depth > max_depth:

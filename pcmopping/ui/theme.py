@@ -5,6 +5,7 @@ Supporte le mode Sombre (#09090B) et le mode Clair (#FAFAFA) à la volée.
 
 import json
 import os
+import tempfile
 import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Dict, Optional
@@ -126,12 +127,23 @@ def load_ui_theme() -> str:
 
 
 def save_ui_theme(mode: str) -> None:
-    prefs_path = os.path.join(get_config_dir(), "ui_prefs.json")
+    cfg_dir = get_config_dir()
+    prefs_path = os.path.join(cfg_dir, "ui_prefs.json")
+    tmp_path = None
     try:
-        with open(prefs_path, "w", encoding="utf-8") as f:
+        os.makedirs(cfg_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".ui_prefs-", suffix=".tmp", dir=cfg_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"theme": mode}, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, prefs_path)
     except OSError:
-        pass
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def set_theme_mode(mode: str, dpi_scale: float = 1.0) -> str:

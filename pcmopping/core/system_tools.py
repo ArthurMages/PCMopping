@@ -14,8 +14,10 @@ import os
 import platform
 import re
 import secrets
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import winreg
@@ -23,6 +25,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from pcmopping.core.audit import AuditLogError, AuditRecordAfterOperationError, audited_operation
+from pcmopping.core.enterprise_policy import PolicyConfigurationError, load_managed_policy
 from pcmopping.core.registry_cleaner import _delete_key_tree, _exists_with_wow64, _extract_local_target
 
 _CRITICAL_PROCESS_NAMES = {
@@ -64,6 +68,15 @@ _PROC_CACHE_LOCK = threading.Lock()
 # ═══════════════════════════════════════════════════════════════
 
 
+def _system_exe(exe_name: str, *, in_windir: bool = False) -> str:
+    """Résout un binaire système Windows natif via %WINDIR% pour éviter tout détournement de PATH."""
+    if os.name != "nt":
+        return exe_name
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(windir, exe_name) if in_windir else os.path.join(windir, "System32", exe_name)
+    return candidate if os.path.isfile(candidate) else exe_name
+
+
 def _run_cmd(args: List[str], timeout: int = 10) -> Tuple[int, str, str]:
     """Exécute un outil CLI Windows sans erreur d'encodage OEM (fr/en)."""
     enc = "oem" if os.name == "nt" else "utf-8"
@@ -91,12 +104,13 @@ def is_admin() -> bool:
 def open_in_explorer(path: str) -> None:
     """Ouvre l'Explorateur Windows sur l'élément ou son dossier parent."""
     norm = os.path.normpath(path)
+    explorer = _system_exe("explorer.exe", in_windir=True)
     if os.path.exists(norm):
-        subprocess.Popen(["explorer", "/select,", norm])
+        subprocess.Popen([explorer, "/select,", norm])
     else:
         parent = os.path.dirname(norm)
         if os.path.isdir(parent):
-            subprocess.Popen(["explorer", parent])
+            subprocess.Popen([explorer, parent])
 
 
 def _resolve_root_entrypoint() -> Optional[str]:
@@ -127,18 +141,26 @@ def relaunch_as_admin() -> bool:
 def flush_dns_cache() -> Tuple[bool, str]:
     """Vide le cache DNS Windows via ipconfig /flushdns."""
     try:
-        rc, out, err = _run_cmd(["ipconfig", "/flushdns"], timeout=10)
+        rc, out, err = _run_cmd([_system_exe("ipconfig.exe"), "/flushdns"], timeout=10)
         msg = out or err or "Cache DNS vidé."
         return rc == 0, msg
     except Exception as exc:
         return False, str(exc)
 
 
+def _is_safe_task_identifier(name: str) -> bool:
+    if not name or len(name) > 260:
+        return False
+    if any(ord(c) < 32 for c in name) or '"' in name:
+        return False
+    return ".." not in name.replace("/", "\\").split("\\")
+
+
 def get_scheduled_task_status(task_name: str = "PCMopping_AutoClean") -> bool:
-    if os.name != "nt":
+    if os.name != "nt" or not _is_safe_task_identifier(task_name):
         return False
     try:
-        rc, _, _ = _run_cmd(["schtasks", "/Query", "/TN", task_name], timeout=8)
+        rc, _, _ = _run_cmd([_system_exe("schtasks.exe"), "/Query", "/TN", task_name], timeout=8)
         return rc == 0
     except Exception:
         return False
@@ -147,6 +169,11 @@ def get_scheduled_task_status(task_name: str = "PCMopping_AutoClean") -> bool:
 def create_scheduled_task(task_name: str = "PCMopping_AutoClean", schedule: str = "WEEKLY") -> Tuple[bool, str]:
     if os.name != "nt":
         return False, "Windows uniquement"
+    if not _is_safe_task_identifier(task_name):
+        return False, "Nom de tâche planifiée invalide."
+    sched_norm = (schedule or "").upper().strip()
+    if sched_norm not in {"DAILY", "WEEKLY", "MONTHLY"}:
+        return False, "Fréquence planifiée invalide."
     if getattr(sys, "frozen", False):
         cmd = f'"{sys.executable}" --auto-clean'
     else:
@@ -154,7 +181,7 @@ def create_scheduled_task(task_name: str = "PCMopping_AutoClean", schedule: str 
         cmd = f'"{sys.executable}" "{main_py}" --auto-clean'
     try:
         rc, out, err = _run_cmd(
-            ["schtasks", "/Create", "/F", "/SC", schedule, "/ST", "10:00", "/TN", task_name, "/TR", cmd],
+            [_system_exe("schtasks.exe"), "/Create", "/F", "/SC", sched_norm, "/ST", "10:00", "/TN", task_name, "/TR", cmd],
             timeout=10,
         )
         return rc == 0, (out or err)
@@ -165,8 +192,10 @@ def create_scheduled_task(task_name: str = "PCMopping_AutoClean", schedule: str 
 def delete_scheduled_task(task_name: str = "PCMopping_AutoClean") -> Tuple[bool, str]:
     if os.name != "nt":
         return False, "Windows uniquement"
+    if not _is_safe_task_identifier(task_name):
+        return False, "Nom de tâche planifiée invalide."
     try:
-        rc, out, err = _run_cmd(["schtasks", "/Delete", "/F", "/TN", task_name], timeout=10)
+        rc, out, err = _run_cmd([_system_exe("schtasks.exe"), "/Delete", "/F", "/TN", task_name], timeout=10)
         return rc == 0, (out or err)
     except Exception as exc:
         return False, str(exc)
@@ -536,13 +565,33 @@ def toggle_startup_item(item: StartupItem, enable: bool) -> Tuple[bool, str]:
 
 def delete_startup_item(item: StartupItem) -> Tuple[bool, str]:
     try:
+        policy = load_managed_policy()
         if item.source_type == "registry" and item.hive:
-            with winreg.OpenKey(item.hive, item.subkey, 0, winreg.KEY_SET_VALUE | item.wow64_flag) as key:
-                winreg.DeleteValue(key, item.name)
+            if policy.disable_registry_cleaning:
+                raise PolicyConfigurationError("La modification des entrées du Registre est désactivée sur ce poste.")
+
+            def remove_registry_value() -> None:
+                with winreg.OpenKey(item.hive, item.subkey, 0, winreg.KEY_SET_VALUE | item.wow64_flag) as key:
+                    winreg.DeleteValue(key, item.name)
+
+            audited_operation(
+                "startup_registry_delete",
+                f"Registry\\{item.subkey}\\{item.name}",
+                remove_registry_value,
+            )
             return True, "Entrée supprimée du registre."
         if item.source_type == "folder" and item.file_path and os.path.exists(item.file_path):
-            os.remove(item.file_path)
+            policy.check_deletion_mode("permanent")
+            audited_operation(
+                "startup_file_delete",
+                item.file_path,
+                lambda: os.remove(item.file_path),
+            )
             return True, "Fichier de démarrage supprimé."
+    except AuditRecordAfterOperationError as exc:
+        return False, f"Action effectuée, mais journal incomplet : {exc}"
+    except (AuditLogError, PolicyConfigurationError) as exc:
+        return False, str(exc)
     except PermissionError:
         return False, "Droits administrateur requis."
     except OSError as exc:
@@ -742,12 +791,89 @@ def get_installed_programs() -> List[InstalledProgram]:
     return programs
 
 
+_UNINSTALL_SYS_BINS = {
+    "msiexec": "msiexec.exe",
+    "msiexec.exe": "msiexec.exe",
+    "rundll32": "rundll32.exe",
+    "rundll32.exe": "rundll32.exe",
+    "regsvr32": "regsvr32.exe",
+    "regsvr32.exe": "regsvr32.exe",
+}
+_QUOTED_UNINST_RE = re.compile(r'^\s*"([^"\r\n]+)"\s*(.*)$')
+_UNQUOTED_UNINST_RE = re.compile(
+    r'^\s*([A-Za-z]:\\[^\r\n]+?\.(?:exe|com|bat|cmd))(?=$|\s)\s*(.*)$',
+    re.IGNORECASE,
+)
+
+
+def parse_uninstall_command(raw_cmd: str, wow64_flag: int = 0) -> Tuple[Optional[str], str]:
+    """Résout de façon sûre l'exécutable et la ligne de commande d'un désinstalleur Windows (anti-CWE-428)."""
+    cmd = os.path.expandvars((raw_cmd or "").strip())
+    if not cmd or any(ord(c) < 32 for c in cmd):
+        return None, ""
+    low = cmd.lower()
+    if low.startswith(("http://", "https://", "ms-settings:", "file://")):
+        return None, ""
+
+    exe_raw: Optional[str] = None
+    rest = ""
+
+    m_q = _QUOTED_UNINST_RE.match(cmd)
+    if m_q:
+        exe_raw = m_q.group(1).strip()
+        rest = m_q.group(2).strip()
+    elif os.path.isfile(cmd):
+        exe_raw = cmd
+    else:
+        m_u = _UNQUOTED_UNINST_RE.match(cmd)
+        if m_u:
+            exe_raw = m_u.group(1).strip()
+            rest = m_u.group(2).strip()
+        else:
+            parts = cmd.split(None, 1)
+            head = parts[0].strip()
+            head_low = head.lower()
+            if head_low in _UNINSTALL_SYS_BINS:
+                exe_raw = _system_exe(_UNINSTALL_SYS_BINS[head_low])
+                rest = parts[1].strip() if len(parts) > 1 else ""
+
+    if not exe_raw:
+        return None, ""
+
+    head_base = exe_raw.lower()
+    if "\\" not in head_base and "/" not in head_base and head_base in _UNINSTALL_SYS_BINS:
+        exe_raw = _system_exe(_UNINSTALL_SYS_BINS[head_base])
+
+    resolved = os.path.abspath(exe_raw)
+    if os.name == "nt" and not os.path.isfile(resolved):
+        if wow64_flag == getattr(winreg, "KEY_WOW64_32KEY", 0):
+            windir = os.environ.get("WINDIR") or r"C:\Windows"
+            sys32_prefix = os.path.join(windir, "System32").lower() + "\\"
+            if resolved.lower().startswith(sys32_prefix):
+                alt = os.path.join(windir, "SysWOW64", resolved[len(sys32_prefix) :])
+                if os.path.isfile(alt):
+                    resolved = alt
+
+    ext = os.path.splitext(resolved)[1].lower()
+    if ext not in {".exe", ".com", ".bat", ".cmd"}:
+        return None, ""
+    if os.name == "nt" and not os.path.isfile(resolved):
+        return None, ""
+
+    cmdline = f'"{resolved}" {rest}' if rest else f'"{resolved}"'
+    return resolved, cmdline
+
+
 def run_uninstaller(prog: InstalledProgram) -> Tuple[bool, str]:
     if not prog.uninstall_cmd:
         return False, "Aucune commande de désinstallation fournie."
+    if os.name == "nt" and prog.hive == winreg.HKEY_CURRENT_USER and is_admin():
+        return False, "Par sécurité, fermez PCMopping et relancez-le sans élévation pour désinstaller une application par utilisateur."
+    exe_path, cmdline = parse_uninstall_command(prog.uninstall_cmd, prog.wow64_flag)
+    if not exe_path:
+        return False, "Exécutable de désinstallation introuvable ou format non pris en charge."
     try:
-        cmd = os.path.expandvars(prog.uninstall_cmd)
-        subprocess.Popen(cmd, shell=True)
+        subprocess.Popen(cmdline, executable=exe_path, shell=False)
         return True, f"Désinstalleur lancé pour {prog.name}."
     except Exception as exc:
         return False, str(exc)
@@ -755,8 +881,35 @@ def run_uninstaller(prog: InstalledProgram) -> Tuple[bool, str]:
 
 def remove_program_registry_entry(prog: InstalledProgram) -> Tuple[bool, str]:
     try:
-        _delete_key_tree(prog.hive, prog.subkey, prog.wow64_flag)
+        if not prog.is_orphaned:
+            return False, "La purge est réservée aux entrées identifiées comme orphelines."
+        if os.name != "nt" or prog.hive not in {winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE}:
+            return False, "Ruche Registre non autorisée."
+        subkey = (prog.subkey or "").replace("/", "\\").strip("\\").casefold()
+        uninstall_root = r"software\microsoft\windows\currentversion\uninstall"
+        allowed_flags = {0, winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY}
+        if (
+            not subkey.startswith(uninstall_root + "\\")
+            or len(subkey.split("\\")) != len(uninstall_root.split("\\")) + 1
+            or prog.wow64_flag not in allowed_flags
+            or (prog.hive == winreg.HKEY_CURRENT_USER and prog.wow64_flag != 0)
+        ):
+            return False, "Clé Registre hors du périmètre de désinstallation autorisé."
+        policy = load_managed_policy()
+        if policy.disable_registry_cleaning:
+            raise PolicyConfigurationError("Le nettoyage du Registre est désactivé sur ce poste.")
+        audited_operation(
+            "orphan_program_registry_delete",
+            f"Registry\\{prog.subkey}",
+            lambda: _delete_key_tree(prog.hive, prog.subkey, prog.wow64_flag),
+            risk="medium",
+            details=prog.name,
+        )
         return True, "Entrée supprimée."
+    except AuditRecordAfterOperationError as exc:
+        return False, f"Entrée supprimée, mais journal incomplet : {exc}"
+    except (AuditLogError, PolicyConfigurationError) as exc:
+        return False, str(exc)
     except PermissionError:
         return False, "Droits administrateur requis."
     except OSError as exc:
@@ -958,7 +1111,7 @@ def get_scheduled_tasks_list(include_microsoft: bool = False) -> List[ScheduledT
         return tasks
     import csv
     try:
-        rc, out, _ = _run_cmd(["schtasks", "/Query", "/FO", "CSV", "/NH", "/V"], timeout=15)
+        rc, out, _ = _run_cmd([_system_exe("schtasks.exe"), "/Query", "/FO", "CSV", "/NH", "/V"], timeout=15)
         if rc != 0 or not out:
             return tasks
         seen = set()
@@ -997,9 +1150,11 @@ def get_scheduled_tasks_list(include_microsoft: bool = False) -> List[ScheduledT
 def set_scheduled_task_enabled(task_path: str, enable: bool) -> Tuple[bool, str]:
     if os.name != "nt":
         return False, "Windows uniquement"
+    if not task_path or not task_path.startswith("\\") or not _is_safe_task_identifier(task_path):
+        return False, "Chemin de tâche planifiée invalide."
     flag = "/ENABLE" if enable else "/DISABLE"
     try:
-        rc, out, err = _run_cmd(["schtasks", "/Change", "/TN", task_path, flag], timeout=10)
+        rc, out, err = _run_cmd([_system_exe("schtasks.exe"), "/Change", "/TN", task_path, flag], timeout=10)
         return rc == 0, (out or err or ("Activée" if enable else "Désactivée"))
     except Exception as exc:
         return False, str(exc)
@@ -1012,8 +1167,18 @@ def set_scheduled_task_enabled(task_path: str, enable: bool) -> Tuple[bool, str]
 
 def shred_file(path: str, passes: int = 3) -> int:
     """Réécrit un fichier sur disque (aléatoire / zéros / 0xFF) puis le supprime. Retourne la taille."""
+    if not 1 <= passes <= 35:
+        raise ValueError("Le nombre de passes doit être compris entre 1 et 35.")
+    if os.path.islink(path):
+        if os.path.isdir(path):
+            os.rmdir(path)
+        else:
+            os.remove(path)
+        return 0
     if not os.path.isfile(path):
         raise FileNotFoundError(path)
+    if os.stat(path, follow_symlinks=False).st_nlink > 1:
+        raise OSError("Broyage refusé : le fichier possède plusieurs liens physiques.")
     size = os.path.getsize(path)
     chunk_size = 1024 * 1024
 
@@ -1045,9 +1210,10 @@ def shred_file(path: str, passes: int = 3) -> int:
     obfuscated = os.path.join(parent, secrets.token_hex(12) + ".del")
     try:
         os.rename(path, obfuscated)
-        os.remove(obfuscated)
     except OSError:
         os.remove(path)
+    else:
+        os.remove(obfuscated)
     return size
 
 
@@ -1057,18 +1223,34 @@ def shred_path(
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
 ) -> Tuple[int, int, List[str]]:
     """Détruit de manière irréversible un fichier ou tout un dossier."""
+    if not 1 <= passes <= 35:
+        raise ValueError("Le nombre de passes doit être compris entre 1 et 35.")
+    if os.path.islink(target_path):
+        try:
+            if os.path.isdir(target_path):
+                os.rmdir(target_path)
+            else:
+                os.remove(target_path)
+            return 1, 0, []
+        except OSError as exc:
+            return 0, 0, [f"{os.path.basename(target_path)} : {exc}"]
     files: List[str] = []
+    errors: List[str] = []
     if os.path.isfile(target_path):
         files = [target_path]
     elif os.path.isdir(target_path):
-        for root, _, filenames in os.walk(target_path):
+        def on_walk_error(exc: OSError) -> None:
+            errors.append(f"{exc.filename or target_path} : {exc}")
+
+        for root, _, filenames in os.walk(target_path, onerror=on_walk_error):
             for fn in filenames:
                 files.append(os.path.join(root, fn))
+    else:
+        return 0, 0, [f"Cible introuvable : {target_path}"]
 
     total = len(files)
     deleted = 0
     freed = 0
-    errors: List[str] = []
 
     for idx, fp in enumerate(files, 1):
         if progress_cb:
@@ -1076,15 +1258,15 @@ def shred_path(
         try:
             freed += shred_file(fp, passes=passes)
             deleted += 1
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"{os.path.basename(fp)} : {exc}")
 
-    if os.path.isdir(target_path):
+    if os.path.isdir(target_path) and not errors:
         import shutil
 
         try:
-            shutil.rmtree(target_path, ignore_errors=False)
-        except Exception as exc:
+            shutil.rmtree(target_path)
+        except OSError as exc:
             errors.append(f"Dossier : {exc}")
 
     return deleted, freed, errors
@@ -1126,17 +1308,30 @@ def wipe_free_space(
 
     wipe_dir = None
     for base in candidate_bases:
-        cand = os.path.join(base, f"PCMopping_WipeFree_{secrets.token_hex(6)}")
+        if os.path.islink(base):
+            continue
         try:
-            os.makedirs(cand, exist_ok=True)
-            probe = os.path.join(cand, "probe.tmp")
-            with open(probe, "wb") as pf:
-                pf.write(b"\x00")
-            os.remove(probe)
+            cand = tempfile.mkdtemp(prefix="PCMopping_WipeFree_", dir=base)
+            if os.path.islink(cand):
+                try:
+                    os.rmdir(cand)
+                except OSError:
+                    pass
+                continue
+            wipe_probe = os.path.join(cand, "probe.tmp")
+            pfd = os.open(
+                wipe_probe,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+                0o600,
+            )
+            try:
+                os.write(pfd, b"\x00")
+            finally:
+                os.close(pfd)
+            os.remove(wipe_probe)
             wipe_dir = cand
             break
         except OSError:
-            shutil.rmtree(cand, ignore_errors=True)
             continue
 
     if not wipe_dir:
@@ -1146,10 +1341,17 @@ def wipe_free_space(
     zero_buf = b"\x00" * chunk_size
     written = 0
     cancelled = False
-    wipe_file = os.path.join(wipe_dir, "wipe_free.tmp")
+    wipe_file = os.path.join(wipe_dir, f"wipe_free_{secrets.token_hex(4)}.tmp")
 
     try:
-        with open(wipe_file, "wb", buffering=0) as f:
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        wfd = os.open(wipe_file, open_flags, 0o600)
+        try:
+            f = os.fdopen(wfd, "wb", buffering=0)
+        except Exception:
+            os.close(wfd)
+            raise
+        with f:
             while written < target_bytes:
                 if cancel_event is not None and cancel_event.is_set():
                     cancelled = True

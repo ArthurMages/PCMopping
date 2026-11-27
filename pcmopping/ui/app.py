@@ -11,7 +11,7 @@ import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 try:
     import customtkinter as ctk
@@ -23,8 +23,17 @@ except ImportError:
     sys.exit(1)
 
 from pcmopping.core import system_tools
-from pcmopping.core.ai_advisor import advise_file
-from pcmopping.core.config import AppConfig
+from pcmopping.core.ai_advisor import FileAdvice, advise_file
+from pcmopping.core.audit import (
+    AuditLogError,
+    AuditRecordAfterOperationError,
+    audited_operation,
+    prune_audit_logs,
+)
+from pcmopping.core.cleanup import clean_detected_item
+from pcmopping.core.config import AppConfig, DEFAULT_ENABLED_CATEGORIES
+from pcmopping.core.enterprise_policy import ManagedPolicy, PolicyConfigurationError, load_managed_policy
+from pcmopping.core.quarantine import QuarantineError, expire_quarantined_items
 from pcmopping.core.scanner import (
     CATEGORIES,
     DetectedFile,
@@ -34,7 +43,7 @@ from pcmopping.core.scanner import (
     get_recycle_bin_info,
     human_size,
 )
-from pcmopping.core.system_tools import is_admin, open_in_explorer, relaunch_as_admin, shred_file
+from pcmopping.core.system_tools import is_admin, open_in_explorer, relaunch_as_admin
 from pcmopping.ui.theme import (
     COLORS,
     FONTS,
@@ -52,7 +61,14 @@ from pcmopping.ui.theme import (
     set_theme_mode,
     truncate_middle,
 )
-from pcmopping.ui.tools_pages import DiskAnalyzerPage, HistoryPage, RegistryPage, SettingsPage, ToolsPage
+from pcmopping.ui.tools_pages import (
+    DiskAnalyzerPage,
+    HistoryPage,
+    QuarantinePage,
+    RegistryPage,
+    SettingsPage,
+    ToolsPage,
+)
 
 try:
     import psutil
@@ -67,6 +83,16 @@ try:
     HAS_SEND2TRASH = True
 except ImportError:
     HAS_SEND2TRASH = False
+
+
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_csv_cell(value: Any) -> Any:
+    """Neutralise l'injection de formules tableur (CWE-1236) lors de l'export CSV."""
+    if isinstance(value, str) and value and value[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + value
+    return value
 
 
 def resource_path(rel_path: str) -> str:
@@ -119,6 +145,28 @@ class PCMoppingApp(ctk.CTk):
                 pass
 
         self.config_data = AppConfig.load()
+        self.policy_error: str | None = None
+        try:
+            self.managed_policy = load_managed_policy(set(DEFAULT_ENABLED_CATEGORIES))
+        except PolicyConfigurationError as exc:
+            self.managed_policy = ManagedPolicy.fail_closed()
+            self.policy_error = str(exc)
+        self.config_data.set_managed_policy(self.managed_policy)
+        self.audit_maintenance_error: str | None = None
+        try:
+            prune_audit_logs(self.managed_policy.audit_retention_days or self.config_data.audit_retention_days)
+        except AuditLogError as exc:
+            self.audit_maintenance_error = str(exc)
+        retention_days = self.managed_policy.quarantine_retention_days or self.config_data.quarantine_retention_days
+        self.quarantine_expired_count = 0
+        self.quarantine_maintenance_errors: List[str] = []
+        try:
+            self.quarantine_expired_count, self.quarantine_maintenance_errors = expire_quarantined_items(
+                retention_days,
+                policy=self.managed_policy,
+            )
+        except (AuditLogError, PolicyConfigurationError, QuarantineError, OSError, ValueError) as exc:
+            self.quarantine_maintenance_errors.append(str(exc))
         self.scanner = Scanner()
         self.pending_scan_request: Optional[tuple] = None
         self.current_page_name: str = "home"
@@ -167,6 +215,18 @@ class PCMoppingApp(ctk.CTk):
         title_row.pack(fill="x")
         ctk.CTkLabel(title_row, text="///", font=("Consolas", 18, "bold"), text_color=COLORS["text_muted"]).pack(side="left", padx=(0, 8))
         ctk.CTkLabel(title_row, text="PCMopping", font=FONTS["heading"], text_color=COLORS["text_primary"]).pack(side="left")
+        is_dark = get_theme_mode() == "dark"
+        self.theme_toggle_btn = ctk.CTkButton(
+            title_row,
+            text="Jour" if is_dark else "Nuit",
+            width=58,
+            height=24,
+            font=FONTS["tiny"],
+            corner_radius=6,
+            **secondary_btn_kwargs(),
+            command=lambda m=("light" if is_dark else "dark"): self.set_ui_theme(m),
+        )
+        self.theme_toggle_btn.pack(side="right", pady=2)
 
         adm = is_admin()
         ctk.CTkLabel(
@@ -198,6 +258,7 @@ class PCMoppingApp(ctk.CTk):
             ("disk", "Analyseur Disque"),
             ("registry", "Registre Windows"),
             ("tools", "Outils Système"),
+            ("quarantine", "Quarantaine"),
             ("settings", "Paramètres"),
             ("history", "Historique"),
         ]
@@ -284,11 +345,33 @@ class PCMoppingApp(ctk.CTk):
                     pass
 
     def _empty_recycle_bin_action(self):
-        if messagebox.askyesno("Vider la Corbeille", "Vider définitivement la Corbeille Windows ?"):
-            rb_sz, rb_cnt = get_recycle_bin_info()
-            if empty_recycle_bin():
-                self.config_data.add_history_entry("Corbeille Windows", rb_cnt, rb_sz, 0, "Vidage complet")
+        try:
+            self.managed_policy.check_deletion_mode("permanent")
+        except PolicyConfigurationError as exc:
+            messagebox.showwarning("Action restreinte", str(exc))
+            return
+        if not messagebox.askyesno("Vider la Corbeille", "Vider définitivement la Corbeille Windows ?"):
+            return
+        rb_sz, rb_cnt = get_recycle_bin_info()
+        try:
+            emptied = audited_operation(
+                "empty_recycle_bin",
+                "Windows Recycle Bin",
+                empty_recycle_bin,
+                size_bytes=rb_sz,
+                details=f"{rb_cnt} élément(s)",
+            )
+        except AuditRecordAfterOperationError as exc:
+            self.config_data.add_history_entry("Corbeille Windows", rb_cnt, rb_sz, 1, "Vidage effectué, audit incomplet")
             self.refresh_sidebar_status()
+            messagebox.showwarning("Vidage effectué, audit incomplet", str(exc))
+            return
+        except (AuditLogError, OSError, RuntimeError) as exc:
+            messagebox.showerror("Vidage de la Corbeille", str(exc))
+            return
+        if emptied:
+            self.config_data.add_history_entry("Corbeille Windows", rb_cnt, rb_sz, 0, "Vidage complet")
+        self.refresh_sidebar_status()
 
     # ── Navigation ───────────────────────────────────────────
 
@@ -329,6 +412,7 @@ class PCMoppingApp(ctk.CTk):
             "disk": DiskAnalyzerPage,
             "registry": RegistryPage,
             "tools": ToolsPage,
+            "quarantine": QuarantinePage,
             "settings": SettingsPage,
             "history": HistoryPage,
         }
@@ -398,13 +482,23 @@ class HomePage(ctk.CTkFrame):
         ctk.CTkLabel(scroll, text="Tableau de bord", font=FONTS["title"], text_color=COLORS["text_primary"]).pack(anchor="w", pady=(2, 2))
         subtitle = ctk.CTkLabel(
             scroll,
-            text=f"Maintenance Windows minimaliste : {len(CATEGORIES)} catégories d'analyse, fichiers fantômes, doublons SHA-256, registre, disque et outils système.",
+            text=f"Maintenance Windows minimaliste, gratuite et ouverte à tous : {len(CATEGORIES)} catégories d'analyse, fichiers fantômes, doublons SHA-256, registre, disque et outils système.",
             font=FONTS["small"],
             text_color=COLORS["text_secondary"],
             justify="left",
             wraplength=760,
         )
         subtitle.pack(anchor="w", pady=(0, 12))
+
+        if self.app.policy_error:
+            ctk.CTkLabel(
+                scroll,
+                text=f"Paramètres système restreints : les actions destructives sont bloquées par sécurité. {self.app.policy_error}",
+                font=FONTS["small_bold"],
+                text_color=COLORS["text_primary"],
+                wraplength=800,
+                justify="left",
+            ).pack(anchor="w", pady=(0, 12))
 
         # Bandeau matériel / poste de travail (façon CCleaner header)
         specs = self._collect_specs()
@@ -856,6 +950,7 @@ class ResultsPage(ctk.CTkFrame):
         self.sort_desc = True
         self._search_after_id = None
         self._last_inspected: Optional[DetectedFile] = None
+        self._advice_cache: Dict[tuple, FileAdvice] = {}
 
         self.search_var = ctk.StringVar(value="")
         self.cat_filter_var = ctk.StringVar(value="Toutes les catégories")
@@ -1078,6 +1173,14 @@ class ResultsPage(ctk.CTkFrame):
             self.page_index += 1
             self._render_table()
 
+    def _get_advice(self, item: DetectedFile) -> FileAdvice:
+        key = (item.path, item.category_id, item.size, item.modified)
+        advice = self._advice_cache.get(key)
+        if advice is None:
+            advice = advise_file(item)
+            self._advice_cache[key] = advice
+        return advice
+
     def _apply_filters(self):
         q = self.search_var.get().strip().lower()
         cat_id = self.cat_option_map.get(self.cat_filter_var.get())
@@ -1096,7 +1199,7 @@ class ResultsPage(ctk.CTkFrame):
                 q not in f.path.lower()
                 and q not in f.reason.lower()
                 and q not in f.category_name.lower()
-                and q not in advise_file(f).verdict.casefold()
+                and q not in self._get_advice(f).verdict.casefold()
             ):
                 continue
             items.append(f)
@@ -1130,7 +1233,7 @@ class ResultsPage(ctk.CTkFrame):
             "size": lambda f: f.size,
             "modified": lambda f: f.modified,
             "risk": lambda f: {"low": 0, "medium": 1, "high": 2}.get(f.risk, 9),
-            "advice": lambda f: (advise_file(f).verdict, -advise_file(f).confidence),
+            "advice": lambda f: (self._get_advice(f).verdict, -self._get_advice(f).confidence),
             "reason": lambda f: f.reason.lower(),
             "path": lambda f: f.path.lower(),
         }
@@ -1152,7 +1255,7 @@ class ResultsPage(ctk.CTkFrame):
         for idx, f in enumerate(self.filtered_items[start:end]):
             iid = str(idx)
             self.iid_to_item[iid] = f
-            advice = advise_file(f)
+            advice = self._get_advice(f)
             self.tree.insert(
                 "",
                 "end",
@@ -1226,7 +1329,7 @@ class ResultsPage(ctk.CTkFrame):
         item = self._last_inspected
         avail_px = max(260, self.inspector.winfo_width() / max(1.0, self.app.dpi_scale) - 220)
         max_chars = max(40, int(avail_px / 7.0))
-        advice = advise_file(item)
+        advice = self._get_advice(item)
         meta_txt = f"{item.size_human}  •  Accédé : {item.accessed_date}  •  {truncate_middle(item.reason, 36)}"
         path_cap = max(20, min(68, max_chars - len(meta_txt) - 6))
         explanation = (
@@ -1342,28 +1445,31 @@ class ResultsPage(ctk.CTkFrame):
                         ]
                     )
                     for it in items:
-                        advice = advise_file(it)
+                        advice = self._get_advice(it)
                         writer.writerow(
                             [
-                                it.selected,
-                                it.filename,
-                                it.category_name,
-                                it.size,
-                                it.size_human,
-                                it.modified_date,
-                                it.accessed_date,
-                                it.risk,
-                                advice.verdict,
-                                advice.confidence,
-                                advice.explanation,
-                                it.reason,
-                                it.path,
+                                sanitize_csv_cell(v)
+                                for v in (
+                                    it.selected,
+                                    it.filename,
+                                    it.category_name,
+                                    it.size,
+                                    it.size_human,
+                                    it.modified_date,
+                                    it.accessed_date,
+                                    it.risk,
+                                    advice.verdict,
+                                    advice.confidence,
+                                    advice.explanation,
+                                    it.reason,
+                                    it.path,
+                                )
                             ]
                         )
             else:
                 payload = []
                 for it in items:
-                    advice = advise_file(it)
+                    advice = self._get_advice(it)
                     payload.append(
                         {
                             "selected": it.selected,
@@ -1429,10 +1535,16 @@ class ConfirmDialog(ctk.CTkToplevel):
         high_cnt = sum(1 for f in files if f.risk == "high")
 
         ctk.CTkLabel(c, text="CONFIRMATION", font=("Segoe UI", 10, "bold"), text_color=COLORS["text_muted"]).pack(pady=(0, 6))
-        ctk.CTkLabel(c, text=f"Supprimer {len(files):,} élément(s) ?\nEspace libéré : {human_size(total_size)}".replace(",", " "), font=FONTS["subheading"], text_color=COLORS["text_primary"], justify="center").pack(pady=(0, 6))
+        ctk.CTkLabel(c, text=f"Traiter {len(files):,} élément(s) ?\nTaille totale : {human_size(total_size)}".replace(",", " "), font=FONTS["subheading"], text_color=COLORS["text_primary"], justify="center").pack(pady=(0, 6))
         ctk.CTkLabel(c, text=f"{low_cnt} sans risque   •   {med_cnt} modéré(s)   •   {high_cnt} à vérifier", font=FONTS["small"], text_color=COLORS["text_secondary"]).pack(pady=(0, 14))
 
-        default_mode = "trash" if (HAS_SEND2TRASH and app.config_data.use_trash) else "permanent"
+        policy = app.managed_policy
+        retention = policy.quarantine_retention_days or app.config_data.quarantine_retention_days
+        default_mode = (
+            "trash"
+            if (HAS_SEND2TRASH and app.config_data.use_trash and not policy.require_quarantine)
+            else "quarantine"
+        )
         self.delete_mode = ctk.StringVar(value=default_mode)
 
         modes_box = ctk.CTkFrame(c, **card_kwargs(10))
@@ -1440,13 +1552,28 @@ class ConfirmDialog(ctk.CTkToplevel):
         mi = ctk.CTkFrame(modes_box, fg_color="transparent")
         mi.pack(fill="x", padx=14, pady=12)
 
-        rb_trash = ctk.CTkRadioButton(mi, text="Envoyer vers la Corbeille Windows (réversible, recommandé)", variable=self.delete_mode, value="trash", font=FONTS["small"], **radio_kwargs())
-        rb_trash.pack(anchor="w", pady=3)
-        if not HAS_SEND2TRASH:
-            rb_trash.configure(state="disabled")
-        ctk.CTkRadioButton(mi, text="Suppression définitive standard", variable=self.delete_mode, value="permanent", font=FONTS["small"], **radio_kwargs()).pack(anchor="w", pady=3)
-        ctk.CTkRadioButton(mi, text="Broyeur sécurisé (1 passe aléatoire + suppression)", variable=self.delete_mode, value="shred1", font=FONTS["small"], **radio_kwargs()).pack(anchor="w", pady=3)
-        ctk.CTkRadioButton(mi, text="Broyeur DoD (3 passes + suppression irréversible)", variable=self.delete_mode, value="shred3", font=FONTS["small"], **radio_kwargs()).pack(anchor="w", pady=3)
+        modes = [(f"Quarantaine PCMopping (restaurable pendant {retention} jours)", "quarantine")]
+        if not policy.require_quarantine:
+            if HAS_SEND2TRASH:
+                modes.append(("Corbeille Windows (restaurable depuis Windows)", "trash"))
+            if not policy.disable_permanent_delete:
+                modes.append(("Suppression définitive standard", "permanent"))
+            if not policy.disable_secure_wipe:
+                modes.extend(
+                    [
+                        ("Broyeur sécurisé (1 passe + suppression)", "shred1"),
+                        ("Broyeur DoD (3 passes + suppression)", "shred3"),
+                    ]
+                )
+        for label, mode in modes:
+            ctk.CTkRadioButton(
+                mi,
+                text=label,
+                variable=self.delete_mode,
+                value=mode,
+                font=FONTS["small"],
+                **radio_kwargs(),
+            ).pack(anchor="w", pady=3)
 
         bf = ctk.CTkFrame(c, fg_color="transparent")
         bf.pack(fill="x", pady=(6, 0))
@@ -1455,6 +1582,11 @@ class ConfirmDialog(ctk.CTkToplevel):
 
     def _confirm(self):
         mode = self.delete_mode.get()
+        try:
+            self.app.managed_policy.check_deletion_mode(mode)
+        except PolicyConfigurationError as exc:
+            messagebox.showwarning("Action restreinte", str(exc))
+            return
         self.destroy()
         CleaningProgress(self.parent_page, self.app, self.files, mode)
 
@@ -1493,7 +1625,7 @@ class CleaningProgress(ctk.CTkToplevel):
         c = ctk.CTkFrame(self, fg_color="transparent")
         c.pack(fill="both", expand=True, padx=24, pady=18)
 
-        self.status_lbl = ctk.CTkLabel(c, text="Suppression en cours…", font=FONTS["subheading"], text_color=COLORS["text_primary"])
+        self.status_lbl = ctk.CTkLabel(c, text="Traitement en cours…", font=FONTS["subheading"], text_color=COLORS["text_primary"])
         self.status_lbl.pack(pady=(6, 12))
         self.pb = ctk.CTkProgressBar(c, height=8, progress_color=COLORS["primary"], fg_color=COLORS["border"], corner_radius=4)
         self.pb.pack(fill="x", padx=12, pady=(0, 8))
@@ -1519,28 +1651,29 @@ class CleaningProgress(ctk.CTkToplevel):
         for idx, f in enumerate(ordered):
             self._current = idx + 1
             try:
-                if not os.path.exists(f.path):
+                if not os.path.lexists(f.path):
                     self._deleted_paths.add(f.path)
                     continue
-                if self.delete_mode == "trash" and HAS_SEND2TRASH:
-                    _s2t(os.path.normpath(f.path))
-                elif self.delete_mode in ("shred1", "shred3") and not f.is_dir:
-                    passes = 3 if self.delete_mode == "shred3" else 1
-                    shred_file(f.path, passes=passes)
-                else:
-                    if f.is_dir:
-                        import shutil
-
-                        if f.category_id == "empty_dirs":
-                            os.rmdir(f.path)
-                        else:
-                            shutil.rmtree(f.path)
-                    else:
-                        os.remove(f.path)
+                result = clean_detected_item(
+                    f,
+                    self.delete_mode,
+                    self.app.managed_policy,
+                    retention_days=(
+                        self.app.managed_policy.quarantine_retention_days
+                        or self.app.config_data.quarantine_retention_days
+                    ),
+                    send_to_trash=_s2t if HAS_SEND2TRASH else None,
+                )
                 self._deleted += 1
-                self._freed += f.size
+                self._freed += result.bytes_freed
                 self._deleted_paths.add(f.path)
-            except Exception as e:
+            except AuditRecordAfterOperationError as e:
+                self._deleted += 1
+                if isinstance(e.operation_result, int):
+                    self._freed += max(0, e.operation_result)
+                self._deleted_paths.add(f.path)
+                self._errors.append(f"{f.filename} : {e}")
+            except (OSError, RuntimeError, ValueError) as e:
                 self._errors.append(f"{f.filename} : {e}")
         self._done = True
 
@@ -1549,18 +1682,18 @@ class CleaningProgress(ctk.CTkToplevel):
             return
         self.pb.set(self._current / max(self._total, 1))
         self.detail_lbl.configure(text=f"Élément {self._current} / {self._total}")
-        self.stats_lbl.configure(text=f"{self._deleted:,} supprimés  •  {human_size(self._freed)} libérés  •  {len(self._errors)} erreurs".replace(",", " "))
+        self.stats_lbl.configure(text=self._summary_text())
         if self._done:
             self._on_done()
         else:
             self.after(80, self._poll)
 
     def _on_done(self):
-        self.status_lbl.configure(text="Nettoyage terminé")
+        self.status_lbl.configure(text="Traitement terminé")
         self.pb.set(1.0)
         self.close_btn.configure(state="normal")
 
-        msg = f"{self._deleted:,} supprimés  •  {human_size(self._freed)} libérés".replace(",", " ")
+        msg = self._summary_text()
         if self._errors:
             msg += f"  •  {len(self._errors)} ignoré(s)"
         self.stats_lbl.configure(text=msg, text_color=COLORS["text_primary"])
@@ -1573,7 +1706,13 @@ class CleaningProgress(ctk.CTkToplevel):
             self.err_box.insert("1.0", f"Aucun incident. {self._deleted} élément(s) nettoyé(s) avec succès.")
         self.err_box.configure(state="disabled")
 
-        mode_lbl = {"trash": "Corbeille", "permanent": "Définitif", "shred1": "Broyeur 1-passe", "shred3": "Broyeur 3-passes DoD"}.get(self.delete_mode, self.delete_mode)
+        mode_lbl = {
+            "quarantine": "Quarantaine",
+            "trash": "Corbeille Windows",
+            "permanent": "Définitif",
+            "shred1": "Broyeur 1-passe",
+            "shred3": "Broyeur 3-passes DoD",
+        }.get(self.delete_mode, self.delete_mode)
         self.app.config_data.add_history_entry(
             action_type=f"Nettoyeur PC ({self.app.scanner.scan_mode})",
             deleted_count=self._deleted,
@@ -1581,6 +1720,13 @@ class CleaningProgress(ctk.CTkToplevel):
             error_count=len(self._errors),
             detail=mode_lbl,
         )
+
+    def _summary_text(self) -> str:
+        processed = "mis en quarantaine" if self.delete_mode == "quarantine" else "traités"
+        return (
+            f"{self._deleted:,} {processed}  •  {human_size(self._freed)} réellement libérés  •  "
+            f"{len(self._errors)} erreur(s)"
+        ).replace(",", " ")
 
     def _close(self):
         self.app.scanner.results = [f for f in self.app.scanner.results if f.path not in self._deleted_paths]

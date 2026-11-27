@@ -8,7 +8,10 @@ import os
 import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pcmopping.core.enterprise_policy import ManagedPolicy
 
 
 def get_config_dir() -> str:
@@ -83,6 +86,8 @@ class AppConfig:
     auto_backup_registry: bool = True
     secure_wipe_passes: int = 3
     scan_max_depth: int = 12
+    quarantine_retention_days: int = 90
+    audit_retention_days: int = 90
     enabled_categories: Dict[str, bool] = field(
         default_factory=lambda: dict(DEFAULT_ENABLED_CATEGORIES)
     )
@@ -126,6 +131,8 @@ class AppConfig:
                 auto_backup_registry=bool(raw.get("auto_backup_registry", True)),
                 secure_wipe_passes=max(1, min(35, int(raw.get("secure_wipe_passes", 3)))),
                 scan_max_depth=max(2, min(32, int(raw.get("scan_max_depth", 12)))),
+                quarantine_retention_days=max(1, min(365, int(raw.get("quarantine_retention_days", 90)))),
+                audit_retention_days=max(1, min(365, int(raw.get("audit_retention_days", 90)))),
                 enabled_categories=enabled,
                 excluded_paths=excl,
                 history=hist,
@@ -136,20 +143,30 @@ class AppConfig:
     def save(self) -> None:
         cfg_dir = get_config_dir()
         cfg_path = os.path.join(cfg_dir, "config.json")
-        tmp_path = os.path.join(cfg_dir, "config.json.tmp")
+        tmp_path = None
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
+            fd, tmp_path = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=cfg_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(asdict(self), f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, cfg_path)
         except OSError:
-            try:
-                if os.path.exists(tmp_path):
+            if tmp_path and os.path.exists(tmp_path):
+                try:
                     os.remove(tmp_path)
-            except OSError:
-                pass
+                except OSError:
+                    pass
 
     def is_category_enabled(self, cat_id: str) -> bool:
-        return self.enabled_categories.get(cat_id, True)
+        policy = getattr(self, "_managed_policy", None)
+        return (
+            self.enabled_categories.get(cat_id, True)
+            and (policy is None or cat_id not in policy.disabled_categories)
+        )
+
+    def set_managed_policy(self, policy: "ManagedPolicy") -> None:
+        self._managed_policy = policy
 
     def add_exclusion(self, path: str) -> bool:
         norm = os.path.normcase(os.path.normpath(path))

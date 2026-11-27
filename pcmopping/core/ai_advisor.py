@@ -34,9 +34,10 @@ _CACHE_CATEGORIES = {
     "uwp_cache",
 }
 _SENSITIVE_EXTENSIONS = {
-    ".7z", ".csv", ".db", ".doc", ".docx", ".jpg", ".jpeg", ".kdbx",
-    ".key", ".mp3", ".mp4", ".pdf", ".pem", ".png", ".ppt", ".pptx",
-    ".ps1", ".py", ".sql", ".sqlite", ".txt", ".xls", ".xlsx", ".zip",
+    ".7z", ".csv", ".db", ".doc", ".docx", ".env", ".gpg", ".heic", ".jpg", ".jpeg",
+    ".kdb", ".kdbx", ".key", ".mp3", ".mp4", ".ods", ".odt", ".p12", ".pdf", ".pem",
+    ".pfx", ".png", ".ppk", ".ppt", ".pptx", ".ps1", ".psd", ".py", ".raw", ".sql",
+    ".sqlite", ".sqlite3", ".txt", ".xls", ".xlsx", ".zip",
 }
 _SENSITIVE_PATH_PARTS = {
     "bureau",
@@ -75,12 +76,40 @@ def advise_file(item: DetectedFile, *, now: float | None = None) -> FileAdvice:
         )
 
     path_parts = {part.casefold() for part in item.path.replace("/", "\\").split("\\") if part}
-    extension = os.path.splitext(item.filename)[1].casefold()
-    if extension in _SENSITIVE_EXTENSIONS or path_parts & _SENSITIVE_PATH_PARTS:
+    low_name = item.filename.casefold()
+    extension = os.path.splitext(low_name)[1]
+    if (
+        extension in _SENSITIVE_EXTENSIONS
+        or low_name in _SENSITIVE_EXTENSIONS
+        or low_name == ".env"
+        or low_name.startswith(".env.")
+    ):
         return FileAdvice(
             "Important — Conserver",
             88,
-            "Le type de fichier ou son emplacement ressemble à des données personnelles, de travail ou de projet.",
+            "L'extension du fichier correspond à des données personnelles, de travail, clés ou archives.",
+        )
+
+    if item.category_id == "installer_cache" and extension in {".exe", ".msi", ".msix", ".appx", ".cab"}:
+        current_time = time.time() if now is None else now
+        age_days = max(0, int((current_time - item.modified) / 86_400))
+        if age_days >= 30:
+            return FileAdvice(
+                "Probablement inutile",
+                80,
+                "Ancien programme d'installation ; généralement inutile si le logiciel est déjà installé.",
+            )
+        return FileAdvice(
+            "À vérifier",
+            72,
+            "Fichier d'installation conservé dans Téléchargements ; vérifiez si vous souhaitez le garder.",
+        )
+
+    if path_parts & _SENSITIVE_PATH_PARTS:
+        return FileAdvice(
+            "Important — Conserver",
+            88,
+            "L'emplacement du fichier ressemble à un dossier personnel, de travail ou de projet.",
         )
 
     if item.category_id in _CACHE_CATEGORIES:
