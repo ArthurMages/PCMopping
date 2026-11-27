@@ -49,6 +49,13 @@ Conçue comme une alternative complète, rapide et transparente à **CCleaner**,
 - Thème minimaliste monochrome **Sombre (`#09090B`)** / **Clair (`#FAFAFA`)** commutable à chaud dans Paramètres.
 - Tâche planifiée Windows en 1 clic (`PCMopping_AutoClean` via `--auto-clean`), élévation UAC (`Relancer en Administrateur`), liste blanche persistante et historique dans `%APPDATA%\PCMopping\`.
 
+### 6. 🤖 Conseiller de fichiers et second avis IA (facultatif)
+- **Conseil local immédiat** : règles déterministes Python évaluant la catégorie détectée, le niveau de risque, l'extension, l'emplacement et l'ancienneté. Chaque résultat affiche un verdict parmi « À supprimer (sûr) », « Probablement inutile », « À vérifier » et « Important — Conserver », avec une explication.
+- L'indice affiché sur 100 mesure la force des règles utilisées ; ce n'est **pas** une probabilité statistique ni un modèle entraîné. Le conseiller ne modifie jamais la sélection et ne supprime aucun fichier.
+- **Second avis LLM à la demande** : optionnel dans Paramètres, via Ollama local ou une API OpenAI-compatible. Aucun modèle, `torch` ou `transformers` n'est embarqué dans l'exécutable ; Ollama et son modèle doivent être installés séparément.
+- Avant chaque requête, PCMopping demande confirmation. Seules la catégorie, l'extension, la taille, l'ancienneté et le niveau de risque sont envoyés ; ni le nom, ni le chemin complet, ni le contenu du fichier ne sont transmis.
+- Pour un fournisseur distant, utiliser une adresse **HTTPS** et définir la clé via la variable d'environnement indiquée dans Paramètres (par défaut `PCMOPPING_AI_API_KEY`). La valeur de la clé n'est jamais enregistrée dans `config.json` ni dans le dépôt. Un service distant implique toutefois l'envoi des métadonnées choisies.
+
 ---
 
 ## 🚀 Installation, Lancement & Compilation

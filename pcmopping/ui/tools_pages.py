@@ -1454,6 +1454,80 @@ class SettingsPage(ctk.CTkFrame):
 
         ctk.CTkButton(ti, text="Enregistrer les seuils", width=180, height=34, font=FONTS["small_bold"], corner_radius=7, **primary_btn_kwargs(), command=self._save_settings).pack(anchor="w", pady=(10, 0))
 
+        # ── Conseiller local et second avis LLM facultatif ──
+        ai_card = ctk.CTkFrame(scroll, **card_kwargs(10))
+        ai_card.pack(fill="x", pady=(0, 14))
+        ai_inner = ctk.CTkFrame(ai_card, fg_color="transparent")
+        ai_inner.pack(fill="x", padx=18, pady=14)
+        ctk.CTkLabel(
+            ai_inner,
+            text="Conseiller de fichiers & second avis IA",
+            font=FONTS["subheading"],
+            text_color=COLORS["text_primary"],
+        ).pack(anchor="w", pady=(0, 4))
+        ctk.CTkLabel(
+            ai_inner,
+            text=(
+                "Le conseil local est immédiat, hors ligne et fondé sur des règles explicables. "
+                "Le second avis est facultatif et n'envoie que des métadonnées, après confirmation. "
+                "Aucune clé API n'est enregistrée ici."
+            ),
+            font=FONTS["small"],
+            text_color=COLORS["text_secondary"],
+            justify="left",
+            wraplength=800,
+        ).pack(anchor="w", pady=(0, 8))
+
+        provider_labels = {
+            "disabled": "Désactivé",
+            "ollama": "Ollama local",
+            "openai_compatible": "API OpenAI-compatible",
+        }
+        provider_label = provider_labels.get(cfg.llm_provider, "Désactivé")
+        self.llm_provider_var = ctk.StringVar(value=provider_label)
+        self.llm_provider_map = {label: key for key, label in provider_labels.items()}
+
+        ai_grid = ctk.CTkFrame(ai_inner, fg_color="transparent")
+        ai_grid.pack(fill="x", pady=(0, 8))
+        ai_grid.columnconfigure(1, weight=1)
+        ctk.CTkLabel(ai_grid, text="Fournisseur :", font=FONTS["small"], text_color=COLORS["text_secondary"]).grid(row=0, column=0, sticky="w", pady=4)
+        ctk.CTkOptionMenu(
+            ai_grid,
+            variable=self.llm_provider_var,
+            values=list(provider_labels.values()),
+            width=220,
+            **optionmenu_kwargs(),
+            command=lambda _value: self._save_settings(),
+        ).grid(row=0, column=1, sticky="w", padx=10, pady=4)
+
+        self.llm_endpoint_var = ctk.StringVar(value=cfg.llm_endpoint)
+        self.llm_model_var = ctk.StringVar(value=cfg.llm_model)
+        self.llm_api_key_env_var = ctk.StringVar(value=cfg.llm_api_key_env)
+        for row, label, variable in [
+            (1, "Adresse du service :", self.llm_endpoint_var),
+            (2, "Nom du modèle installé :", self.llm_model_var),
+            (3, "Nom de la variable d'environnement de clé API :", self.llm_api_key_env_var),
+        ]:
+            ctk.CTkLabel(ai_grid, text=label, font=FONTS["small"], text_color=COLORS["text_secondary"]).grid(row=row, column=0, sticky="w", pady=4)
+            ctk.CTkEntry(
+                ai_grid,
+                textvariable=variable,
+                fg_color=COLORS["bg_input"],
+                border_color=COLORS["border"],
+                text_color=COLORS["text_primary"],
+            ).grid(row=row, column=1, sticky="ew", padx=10, pady=4)
+
+        ctk.CTkButton(
+            ai_inner,
+            text="Enregistrer les paramètres IA",
+            width=210,
+            height=34,
+            font=FONTS["small_bold"],
+            corner_radius=7,
+            **secondary_btn_kwargs(),
+            command=self._save_settings,
+        ).pack(anchor="w", pady=(2, 0))
+
         # ── Planification Windows (Task Scheduler) ──
         sched_card = ctk.CTkFrame(scroll, **card_kwargs(10))
         sched_card.pack(fill="x", pady=(0, 14))
@@ -1566,6 +1640,10 @@ class SettingsPage(ctk.CTkFrame):
         cfg.detect_app_remnants = self.remnants_var.get()
         cfg.use_trash = self.trash_var.get()
         cfg.auto_backup_registry = self.reg_backup_var.get()
+        cfg.llm_provider = self.llm_provider_map.get(self.llm_provider_var.get(), "disabled")
+        cfg.llm_endpoint = self.llm_endpoint_var.get().strip()
+        cfg.llm_model = self.llm_model_var.get().strip()
+        cfg.llm_api_key_env = self.llm_api_key_env_var.get().strip()
         for cid, var in self.cat_vars.items():
             cfg.enabled_categories[cid] = var.get()
         cfg.save()

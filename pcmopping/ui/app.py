@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import platform
+import queue
 import sys
 import threading
 import time
@@ -23,6 +24,12 @@ except ImportError:
     sys.exit(1)
 
 from pcmopping.core import system_tools
+from pcmopping.core.ai_advisor import (
+    AIReviewError,
+    LLMReviewSettings,
+    advise_file,
+    request_second_opinion,
+)
 from pcmopping.core.config import AppConfig
 from pcmopping.core.scanner import (
     CATEGORIES,
@@ -839,6 +846,7 @@ class ResultsPage(ctk.CTkFrame):
         ("size", "Taille", 100, "e"),
         ("modified", "Modifié", 155, "center"),
         ("risk", "Risque", 105, "center"),
+        ("advice", "Conseil local", 190, "w"),
         ("reason", "Raison de détection", 260, "w"),
         ("path", "Chemin complet", 420, "w"),
     ]
@@ -996,7 +1004,7 @@ class ResultsPage(ctk.CTkFrame):
         self.clean_btn = ctk.CTkButton(ab, text="Supprimer la sélection", font=FONTS["body_bold"], height=40, width=280, corner_radius=8, **primary_btn_kwargs(), command=self._ask_clean)
         self.clean_btn.pack(side="right", pady=12)
 
-        self.inspector = ctk.CTkFrame(self, height=46, **card_kwargs(10))
+        self.inspector = ctk.CTkFrame(self, height=68, **card_kwargs(10))
         self.inspector.pack(fill="x", side="bottom", padx=24, pady=(0, 8))
         self.inspector.pack_propagate(False)
         insp_inner = ctk.CTkFrame(self.inspector, fg_color="transparent")
@@ -1006,6 +1014,17 @@ class ResultsPage(ctk.CTkFrame):
         self.open_btn.pack(side="right", padx=(6, 0))
         self.excl_btn = ctk.CTkButton(insp_inner, text="Exclure", width=84, height=28, font=FONTS["tiny"], state="disabled", **secondary_btn_kwargs(), command=self._exclude_focused)
         self.excl_btn.pack(side="right", padx=(8, 0))
+        self.ai_review_btn = ctk.CTkButton(
+            insp_inner,
+            text="Second avis IA",
+            width=118,
+            height=28,
+            font=FONTS["tiny"],
+            state="disabled",
+            **secondary_btn_kwargs(),
+            command=self._ask_ai_review,
+        )
+        self.ai_review_btn.pack(side="right", padx=(8, 0))
 
         self.inspector_lbl = ctk.CTkLabel(
             insp_inner,
@@ -1091,7 +1110,12 @@ class ResultsPage(ctk.CTkFrame):
                 continue
             if min_sz and f.size < min_sz:
                 continue
-            if q and (q not in f.path.lower() and q not in f.reason.lower() and q not in f.category_name.lower()):
+            if q and (
+                q not in f.path.lower()
+                and q not in f.reason.lower()
+                and q not in f.category_name.lower()
+                and q not in advise_file(f).verdict.casefold()
+            ):
                 continue
             items.append(f)
 
@@ -1124,6 +1148,7 @@ class ResultsPage(ctk.CTkFrame):
             "size": lambda f: f.size,
             "modified": lambda f: f.modified,
             "risk": lambda f: {"low": 0, "medium": 1, "high": 2}.get(f.risk, 9),
+            "advice": lambda f: (advise_file(f).verdict, -advise_file(f).confidence),
             "reason": lambda f: f.reason.lower(),
             "path": lambda f: f.path.lower(),
         }
@@ -1145,11 +1170,22 @@ class ResultsPage(ctk.CTkFrame):
         for idx, f in enumerate(self.filtered_items[start:end]):
             iid = str(idx)
             self.iid_to_item[iid] = f
+            advice = advise_file(f)
             self.tree.insert(
                 "",
                 "end",
                 iid=iid,
-                values=("☑" if f.selected else "☐", f.filename, f.category_name, f.size_human, f.modified_date, risk_labels.get(f.risk, f.risk), f.reason, f.path),
+                values=(
+                    "☑" if f.selected else "☐",
+                    f.filename,
+                    f.category_name,
+                    f.size_human,
+                    f.modified_date,
+                    risk_labels.get(f.risk, f.risk),
+                    f"{advice.verdict} ({advice.confidence}/100)",
+                    f.reason,
+                    f.path,
+                ),
                 tags=(f.risk,),
             )
 
@@ -1208,9 +1244,17 @@ class ResultsPage(ctk.CTkFrame):
         item = self._last_inspected
         avail_px = max(260, self.inspector.winfo_width() / max(1.0, self.app.dpi_scale) - 220)
         max_chars = max(40, int(avail_px / 7.0))
+        advice = advise_file(item)
         meta_txt = f"{item.size_human}  •  Accédé : {item.accessed_date}  •  {truncate_middle(item.reason, 36)}"
         path_cap = max(20, min(68, max_chars - len(meta_txt) - 6))
-        self.inspector_lbl.configure(text=f"{truncate_middle(item.path, path_cap)}  •  {meta_txt}")
+        explanation = (
+            f"Conseil local : {advice.verdict} — indice heuristique {advice.confidence}/100. "
+            f"{advice.explanation}"
+        )
+        self.inspector_lbl.configure(
+            text=f"{truncate_middle(item.path, path_cap)}  •  {meta_txt}\n{explanation}",
+            wraplength=max(320, self.inspector.winfo_width() - self.app.px(370)),
+        )
 
     def _on_tree_select(self, _event=None):
         item = self._get_focused_item()
@@ -1218,10 +1262,71 @@ class ResultsPage(ctk.CTkFrame):
         if not item:
             self.open_btn.configure(state="disabled")
             self.excl_btn.configure(state="disabled")
+            self.ai_review_btn.configure(state="disabled")
             return
         self.open_btn.configure(state="normal")
         self.excl_btn.configure(state="normal")
+        self.ai_review_btn.configure(state="normal")
         self._refresh_inspector_label()
+
+    def _ask_ai_review(self):
+        item = self._get_focused_item()
+        if not item:
+            return
+
+        config = self.app.config_data
+        settings = LLMReviewSettings(
+            provider=config.llm_provider,
+            endpoint=config.llm_endpoint,
+            model=config.llm_model,
+            api_key_env=config.llm_api_key_env,
+        )
+        if settings.provider == "disabled":
+            messagebox.showinfo(
+                "Second avis IA",
+                "Activez Ollama local ou une API OpenAI-compatible dans Paramètres pour demander un second avis.",
+                parent=self,
+            )
+            return
+
+        destination = "votre instance Ollama locale" if settings.provider == "ollama" else "le service API configuré"
+        consent = (
+            f"Envoyer à {destination} uniquement la catégorie, l'extension, la taille, l'ancienneté "
+            "et le niveau de risque de cet élément ?\n\n"
+            "Le nom, le chemin complet et le contenu du fichier ne seront pas transmis. "
+            "Cet avis externe reste indicatif et ne modifiera pas la sélection."
+        )
+        if not messagebox.askyesno("Confirmer l'envoi des métadonnées", consent, parent=self):
+            return
+
+        self.ai_review_btn.configure(state="disabled", text="Avis en cours…")
+        result_queue: queue.Queue[tuple[bool, str]] = queue.Queue(maxsize=1)
+
+        def review() -> None:
+            try:
+                result = request_second_opinion(item, settings)
+            except AIReviewError as exc:
+                result_queue.put((False, str(exc)))
+            else:
+                result_queue.put((True, result))
+
+        threading.Thread(target=review, daemon=True).start()
+        self._poll_ai_review(result_queue)
+
+    def _poll_ai_review(self, result_queue: queue.Queue[tuple[bool, str]]) -> None:
+        if not self.winfo_exists():
+            return
+        try:
+            succeeded, result = result_queue.get_nowait()
+        except queue.Empty:
+            self.after(100, lambda: self._poll_ai_review(result_queue))
+            return
+
+        self.ai_review_btn.configure(state="normal", text="Second avis IA")
+        if succeeded:
+            messagebox.showinfo("Second avis IA — indicatif", result, parent=self)
+        else:
+            messagebox.showerror("Second avis IA — échec", result, parent=self)
 
     def _open_focused_in_explorer(self):
         item = self._get_focused_item()
@@ -1298,11 +1403,62 @@ class ResultsPage(ctk.CTkFrame):
             if fmt == "csv":
                 with open(out_path, "w", newline="", encoding="utf-8-sig") as f:
                     writer = csv.writer(f, delimiter=";")
-                    writer.writerow(["Selectionne", "Nom", "Categorie", "Taille_octets", "Taille", "Modifie", "Accede", "Risque", "Raison", "Chemin"])
+                    writer.writerow(
+                        [
+                            "Selectionne",
+                            "Nom",
+                            "Categorie",
+                            "Taille_octets",
+                            "Taille",
+                            "Modifie",
+                            "Accede",
+                            "Risque",
+                            "Conseil_local",
+                            "Confiance_heuristique",
+                            "Explication_conseil",
+                            "Raison",
+                            "Chemin",
+                        ]
+                    )
                     for it in items:
-                        writer.writerow([it.selected, it.filename, it.category_name, it.size, it.size_human, it.modified_date, it.accessed_date, it.risk, it.reason, it.path])
+                        advice = advise_file(it)
+                        writer.writerow(
+                            [
+                                it.selected,
+                                it.filename,
+                                it.category_name,
+                                it.size,
+                                it.size_human,
+                                it.modified_date,
+                                it.accessed_date,
+                                it.risk,
+                                advice.verdict,
+                                advice.confidence,
+                                advice.explanation,
+                                it.reason,
+                                it.path,
+                            ]
+                        )
             else:
-                payload = [{"selected": it.selected, "name": it.filename, "category": it.category_name, "size": it.size, "modified": it.modified_date, "accessed": it.accessed_date, "risk": it.risk, "reason": it.reason, "path": it.path} for it in items]
+                payload = []
+                for it in items:
+                    advice = advise_file(it)
+                    payload.append(
+                        {
+                            "selected": it.selected,
+                            "name": it.filename,
+                            "category": it.category_name,
+                            "size": it.size,
+                            "modified": it.modified_date,
+                            "accessed": it.accessed_date,
+                            "risk": it.risk,
+                            "local_advice": advice.verdict,
+                            "heuristic_confidence": advice.confidence,
+                            "advice_explanation": advice.explanation,
+                            "reason": it.reason,
+                            "path": it.path,
+                        }
+                    )
                 with open(out_path, "w", encoding="utf-8") as f:
                     json.dump(payload, f, ensure_ascii=False, indent=2)
             messagebox.showinfo("Export réussi", f"{len(items):,} éléments exportés vers :\n{out_path}")

@@ -9,22 +9,30 @@ Suite de tests automatisés pour PCMopping :
   - Thème monochrome Sombre / Clair & Interface graphique (8 pages + 6 onglets Outils)
 """
 
+import json
 import os
 import struct
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pcmopping
 from main import _run_auto_clean
+from pcmopping.core.ai_advisor import (
+    AIReviewError,
+    LLMReviewSettings,
+    advise_file,
+    request_second_opinion,
+)
 from pcmopping.core.config import AppConfig
 from pcmopping.core.disk_analyzer import DiskAnalyzer
 from pcmopping.core.lnk_parser import is_broken_shortcut, resolve_lnk_target
 from pcmopping.core.registry_cleaner import _extract_local_target, _format_reg_value
-from pcmopping.core.scanner import CATEGORIES, Scanner, human_size
+from pcmopping.core.scanner import CATEGORIES, DetectedFile, Scanner, human_size
 from pcmopping.core.system_tools import (
     _resolve_root_entrypoint,
     get_browser_extensions,
@@ -75,6 +83,103 @@ def _make_minimal_lnk(target_path: str) -> bytes:
 
 
 class TestPCMopping(unittest.TestCase):
+    def _make_detected_file(
+        self,
+        path: str,
+        category_id: str,
+        *,
+        risk: str = "low",
+        modified: float = 1_700_000_000,
+        selected: bool = False,
+    ):
+        return DetectedFile(
+            path=path,
+            size=4096,
+            category_id=category_id,
+            category_name=category_id,
+            category_icon="",
+            modified=modified,
+            accessed=modified,
+            created=modified,
+            risk=risk,
+            reason="Détection de test",
+            selected=selected,
+        )
+
+    def test_local_file_advice_is_cautious_and_does_not_change_selection(self):
+        now = 1_800_000_000
+        ghost = self._make_detected_file("C:\\Temp\\broken.lnk", "ghost_shortcuts")
+        document = self._make_detected_file(
+            "C:\\Users\\Alice\\Documents\\rapport.docx",
+            "backup_files",
+            risk="medium",
+        )
+        large_file = self._make_detected_file(
+            "C:\\Users\\Alice\\Downloads\\archive.zip",
+            "large_files",
+            risk="high",
+        )
+        stale_cache = self._make_detected_file(
+            "C:\\Temp\\cache.tmp",
+            "system_temp",
+            modified=now - 10 * 86_400,
+        )
+
+        ghost_advice = advise_file(ghost, now=now)
+        self.assertEqual(ghost_advice.verdict, "À supprimer (sûr)")
+        self.assertEqual(ghost.selected, False)
+        self.assertEqual(advise_file(document, now=now).verdict, "Important — Conserver")
+        self.assertEqual(advise_file(large_file, now=now).verdict, "À vérifier")
+        self.assertEqual(advise_file(stale_cache, now=now).verdict, "Probablement inutile")
+        self.assertTrue(all(0 <= advise_file(item, now=now).confidence <= 100 for item in (ghost, document, large_file, stale_cache)))
+
+    def test_llm_second_opinion_sends_only_minimal_metadata(self):
+        item = self._make_detected_file(
+            "C:\\Users\\Alice\\Documents\\secret.docx",
+            "unused_files",
+            risk="medium",
+        )
+        response = mock.MagicMock()
+        response.read.return_value = json.dumps(
+            {"message": {"content": "À vérifier : la date seule ne suffit pas."}}
+        ).encode("utf-8")
+        response_context = mock.MagicMock()
+        response_context.__enter__.return_value = response
+        settings = LLMReviewSettings(
+            provider="ollama",
+            endpoint="http://127.0.0.1:11434",
+            model="test-model",
+            api_key_env="PCMOPPING_AI_API_KEY",
+        )
+
+        with mock.patch(
+            "pcmopping.core.ai_advisor.urllib.request.urlopen",
+            return_value=response_context,
+        ) as urlopen:
+            answer = request_second_opinion(item, settings)
+
+        request = urlopen.call_args.args[0]
+        request_payload = json.loads(request.data)
+        metadata = json.loads(request_payload["messages"][1]["content"])
+        self.assertNotIn("secret.docx", request.data.decode("utf-8"))
+        self.assertIn('".docx"', request.data.decode("utf-8"))
+        self.assertNotIn("Alice", request.data.decode("utf-8"))
+        self.assertNotIn("C:\\Users", request.data.decode("utf-8"))
+        self.assertNotIn("path", metadata)
+        self.assertNotIn("content", metadata)
+        self.assertEqual(answer, "À vérifier : la date seule ne suffit pas.")
+
+    def test_remote_llm_endpoint_requires_https(self):
+        item = self._make_detected_file("C:\\Temp\\sample.tmp", "system_temp")
+        settings = LLMReviewSettings(
+            provider="openai_compatible",
+            endpoint="http://api.example.test",
+            model="test-model",
+            api_key_env="PCMOPPING_AI_API_KEY",
+        )
+        with self.assertRaises(AIReviewError):
+            request_second_opinion(item, settings)
+
     def test_human_size(self):
         self.assertEqual(human_size(0), "0 o")
         self.assertEqual(human_size(512), "512 o")
