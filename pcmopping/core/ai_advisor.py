@@ -1,15 +1,11 @@
-"""Explicable local file advice and optional metadata-only LLM review."""
+"""Explicable, offline advice for detected files."""
 
 from __future__ import annotations
 
-import json
 import os
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlsplit
 
 from pcmopping.core.scanner import DetectedFile
 
@@ -26,18 +22,6 @@ class FileAdvice:
     verdict: AdviceVerdict
     confidence: int
     explanation: str
-
-
-@dataclass(frozen=True, slots=True)
-class LLMReviewSettings:
-    provider: str
-    endpoint: str
-    model: str
-    api_key_env: str
-
-
-class AIReviewError(RuntimeError):
-    """Expected configuration, transport, or response error from an LLM review."""
 
 
 _CACHE_CATEGORIES = {
@@ -154,135 +138,3 @@ def advise_file(item: DetectedFile, *, now: float | None = None) -> FileAdvice:
         60,
         "Les seules métadonnées disponibles ne suffisent pas à déterminer si ce fichier est utile.",
     )
-
-
-def llm_metadata(item: DetectedFile, *, now: float | None = None) -> dict[str, object]:
-    """Build the deliberately minimal LLM payload; never include name, path or content."""
-    current_time = time.time() if now is None else now
-
-    def age_days(timestamp: float) -> int | None:
-        if timestamp <= 0:
-            return None
-        return max(0, int((current_time - timestamp) / 86_400))
-
-    return {
-        "category": item.category_id,
-        "extension": os.path.splitext(item.filename)[1].casefold(),
-        "size_bytes": max(0, int(item.size)),
-        "modified_age_days": age_days(item.modified),
-        "accessed_age_days": age_days(item.accessed),
-        "scanner_risk": item.risk,
-    }
-
-
-def _validate_endpoint(settings: LLMReviewSettings) -> str:
-    if settings.provider not in {"ollama", "openai_compatible"}:
-        raise AIReviewError("Choisissez Ollama local ou une API OpenAI-compatible dans les paramètres.")
-    if not settings.model.strip():
-        raise AIReviewError("Le nom du modèle IA n'est pas renseigné dans les paramètres.")
-
-    endpoint = settings.endpoint.strip()
-    parsed = urlsplit(endpoint)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise AIReviewError("L'adresse du service IA est invalide.")
-
-    host = parsed.hostname.casefold()
-    is_loopback = host in {"localhost", "127.0.0.1", "::1"}
-    if settings.provider == "ollama":
-        if not is_loopback:
-            raise AIReviewError("Ollama doit être configuré sur la machine locale (localhost).")
-        if parsed.scheme != "http":
-            raise AIReviewError("Utilisez l'adresse HTTP locale par défaut d'Ollama.")
-    elif parsed.scheme != "https" and not is_loopback:
-        raise AIReviewError("Une API distante doit utiliser HTTPS.")
-
-    base = endpoint.rstrip("/")
-    if settings.provider == "ollama":
-        return base if base.endswith("/api/chat") else f"{base}/api/chat"
-    if base.endswith("/chat/completions"):
-        return base
-    if base.endswith("/v1"):
-        return f"{base}/chat/completions"
-    return f"{base}/v1/chat/completions"
-
-
-def request_second_opinion(
-    item: DetectedFile,
-    settings: LLMReviewSettings,
-    *,
-    timeout: float = 45,
-) -> str:
-    """Ask the configured service for a second opinion using metadata only."""
-    endpoint = _validate_endpoint(settings)
-    metadata = json.dumps(llm_metadata(item), ensure_ascii=False)
-    messages = [
-        {
-            "role": "system",
-            "content": (
-                "Tu aides à examiner des fichiers Windows à partir de métadonnées seulement. "
-                "Tu ne vois ni le fichier, ni son nom, ni son chemin. Réponds en français en 2 ou 3 phrases, "
-                "indique les incertitudes et ne présente jamais une suppression comme certaine."
-            ),
-        },
-        {"role": "user", "content": metadata},
-    ]
-
-    if settings.provider == "ollama":
-        body = {"model": settings.model.strip(), "messages": messages, "stream": False}
-        headers = {"Content-Type": "application/json"}
-    else:
-        body = {
-            "model": settings.model.strip(),
-            "messages": messages,
-            "max_tokens": 220,
-            "temperature": 0.1,
-        }
-        headers = {"Content-Type": "application/json"}
-        key_name = settings.api_key_env.strip()
-        if not key_name or not key_name.replace("_", "a").isalnum() or key_name[0].isdigit():
-            raise AIReviewError("Le nom de la variable d'environnement de la clé API est invalide.")
-        api_key = os.environ.get(key_name)
-        if not api_key:
-            raise AIReviewError(
-                f"La variable d'environnement {key_name} ne contient pas de clé API. "
-                "PCMopping ne stocke pas la clé dans sa configuration."
-            )
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    request = urllib.request.Request(
-        endpoint,
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw_response = response.read(64 * 1024)
-    except urllib.error.HTTPError as exc:
-        raise AIReviewError(f"Le service IA a répondu avec le code HTTP {exc.code}.") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise AIReviewError(f"Impossible de joindre le service IA : {exc}") from exc
-
-    try:
-        payload = json.loads(raw_response.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AIReviewError("Le service IA a renvoyé une réponse JSON invalide.") from exc
-
-    try:
-        if settings.provider == "ollama":
-            content = payload["message"]["content"]
-        else:
-            content = payload["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise AIReviewError("La réponse du service IA ne contient pas de texte exploitable.") from exc
-
-    if not isinstance(content, str) or not content.strip():
-        raise AIReviewError("Le service IA a renvoyé une réponse vide.")
-    return content.strip()[:2_000]

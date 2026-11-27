@@ -6,7 +6,6 @@ import csv
 import json
 import os
 import platform
-import queue
 import sys
 import threading
 import time
@@ -24,12 +23,7 @@ except ImportError:
     sys.exit(1)
 
 from pcmopping.core import system_tools
-from pcmopping.core.ai_advisor import (
-    AIReviewError,
-    LLMReviewSettings,
-    advise_file,
-    request_second_opinion,
-)
+from pcmopping.core.ai_advisor import advise_file
 from pcmopping.core.config import AppConfig
 from pcmopping.core.scanner import (
     CATEGORIES,
@@ -1014,18 +1008,6 @@ class ResultsPage(ctk.CTkFrame):
         self.open_btn.pack(side="right", padx=(6, 0))
         self.excl_btn = ctk.CTkButton(insp_inner, text="Exclure", width=84, height=28, font=FONTS["tiny"], state="disabled", **secondary_btn_kwargs(), command=self._exclude_focused)
         self.excl_btn.pack(side="right", padx=(8, 0))
-        self.ai_review_btn = ctk.CTkButton(
-            insp_inner,
-            text="Second avis IA",
-            width=118,
-            height=28,
-            font=FONTS["tiny"],
-            state="disabled",
-            **secondary_btn_kwargs(),
-            command=self._ask_ai_review,
-        )
-        self.ai_review_btn.pack(side="right", padx=(8, 0))
-
         self.inspector_lbl = ctk.CTkLabel(
             insp_inner,
             text="Cliquez sur ☑ (ou Espace) pour cocher/décocher. Double-clic pour ouvrir dans l'Explorateur.",
@@ -1262,71 +1244,10 @@ class ResultsPage(ctk.CTkFrame):
         if not item:
             self.open_btn.configure(state="disabled")
             self.excl_btn.configure(state="disabled")
-            self.ai_review_btn.configure(state="disabled")
             return
         self.open_btn.configure(state="normal")
         self.excl_btn.configure(state="normal")
-        self.ai_review_btn.configure(state="normal")
         self._refresh_inspector_label()
-
-    def _ask_ai_review(self):
-        item = self._get_focused_item()
-        if not item:
-            return
-
-        config = self.app.config_data
-        settings = LLMReviewSettings(
-            provider=config.llm_provider,
-            endpoint=config.llm_endpoint,
-            model=config.llm_model,
-            api_key_env=config.llm_api_key_env,
-        )
-        if settings.provider == "disabled":
-            messagebox.showinfo(
-                "Second avis IA",
-                "Activez Ollama local ou une API OpenAI-compatible dans Paramètres pour demander un second avis.",
-                parent=self,
-            )
-            return
-
-        destination = "votre instance Ollama locale" if settings.provider == "ollama" else "le service API configuré"
-        consent = (
-            f"Envoyer à {destination} uniquement la catégorie, l'extension, la taille, l'ancienneté "
-            "et le niveau de risque de cet élément ?\n\n"
-            "Le nom, le chemin complet et le contenu du fichier ne seront pas transmis. "
-            "Cet avis externe reste indicatif et ne modifiera pas la sélection."
-        )
-        if not messagebox.askyesno("Confirmer l'envoi des métadonnées", consent, parent=self):
-            return
-
-        self.ai_review_btn.configure(state="disabled", text="Avis en cours…")
-        result_queue: queue.Queue[tuple[bool, str]] = queue.Queue(maxsize=1)
-
-        def review() -> None:
-            try:
-                result = request_second_opinion(item, settings)
-            except AIReviewError as exc:
-                result_queue.put((False, str(exc)))
-            else:
-                result_queue.put((True, result))
-
-        threading.Thread(target=review, daemon=True).start()
-        self._poll_ai_review(result_queue)
-
-    def _poll_ai_review(self, result_queue: queue.Queue[tuple[bool, str]]) -> None:
-        if not self.winfo_exists():
-            return
-        try:
-            succeeded, result = result_queue.get_nowait()
-        except queue.Empty:
-            self.after(100, lambda: self._poll_ai_review(result_queue))
-            return
-
-        self.ai_review_btn.configure(state="normal", text="Second avis IA")
-        if succeeded:
-            messagebox.showinfo("Second avis IA — indicatif", result, parent=self)
-        else:
-            messagebox.showerror("Second avis IA — échec", result, parent=self)
 
     def _open_focused_in_explorer(self):
         item = self._get_focused_item()

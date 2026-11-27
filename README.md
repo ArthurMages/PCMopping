@@ -49,18 +49,23 @@ Conçue comme une alternative complète, rapide et transparente à **CCleaner**,
 - Thème minimaliste monochrome **Sombre (`#09090B`)** / **Clair (`#FAFAFA`)** commutable à chaud dans Paramètres.
 - Tâche planifiée Windows en 1 clic (`PCMopping_AutoClean` via `--auto-clean`), élévation UAC (`Relancer en Administrateur`), liste blanche persistante et historique dans `%APPDATA%\PCMopping\`.
 
-### 6. 🤖 Conseiller de fichiers et second avis IA (facultatif)
-- **Conseil local immédiat** : règles déterministes Python évaluant la catégorie détectée, le niveau de risque, l'extension, l'emplacement et l'ancienneté. Chaque résultat affiche un verdict parmi « À supprimer (sûr) », « Probablement inutile », « À vérifier » et « Important — Conserver », avec une explication.
+### 6. 🤖 Conseiller local de fichiers (100 % hors ligne)
+- **Conseil immédiat et explicable** : règles Python évaluant la catégorie détectée, le niveau de risque, l'extension, l'emplacement et l'ancienneté. Chaque résultat affiche un verdict parmi « À supprimer (sûr) », « Probablement inutile », « À vérifier » et « Important — Conserver », avec une explication.
 - L'indice affiché sur 100 mesure la force des règles utilisées ; ce n'est **pas** une probabilité statistique ni un modèle entraîné. Le conseiller ne modifie jamais la sélection et ne supprime aucun fichier.
-- **Second avis LLM à la demande** : optionnel dans Paramètres, via Ollama local ou une API OpenAI-compatible. Aucun modèle, `torch` ou `transformers` n'est embarqué dans l'exécutable ; Ollama et son modèle doivent être installés séparément.
-- Avant chaque requête, PCMopping demande confirmation. Seules la catégorie, l'extension, la taille, l'ancienneté et le niveau de risque sont envoyés ; ni le nom, ni le chemin complet, ni le contenu du fichier ne sont transmis.
-- Pour un fournisseur distant, utiliser une adresse **HTTPS** et définir la clé via la variable d'environnement indiquée dans Paramètres (par défaut `PCMOPPING_AI_API_KEY`). La valeur de la clé n'est jamais enregistrée dans `config.json` ni dans le dépôt. Un service distant implique toutefois l'envoi des métadonnées choisies.
+- Aucun LLM, service réseau, Ollama, `torch` ou `transformers` n'est utilisé ou embarqué.
 
 ---
 
-## 🚀 Installation, Lancement & Compilation
+## 🚀 Installation, lancement & compilation
 
-### Lancer depuis Python
+### Installer l'application Windows (recommandé)
+1. Ouvrez la page [Dernière version de PCMopping](https://github.com/ArthurMages/PCMopping/releases/latest).
+2. Téléchargez `PCMopping-Setup-1.0.0.exe` et lancez-le.
+3. L'installateur installe l'application pour l'utilisateur courant, crée les raccourcis du menu Démarrer et du Bureau, puis propose de lancer PCMopping.
+
+Python n'a pas besoin d'être installé sur le PC cible. PCMopping peut ensuite être lancé depuis ses raccourcis et désinstallé dans les paramètres Windows. L'installeur n'étant pas signé numériquement, Windows SmartScreen peut afficher un avertissement.
+
+### Lancer depuis les sources (développement)
 ```bash
 python -m pip install -r requirements.txt
 python main.py
@@ -80,27 +85,8 @@ python main.py --auto-clean
 ```
 *(Ou `PCMopping.exe --auto-clean` avec l'exécutable compilé, utilisé notamment par le Planificateur de tâches Windows `PCMopping_AutoClean`.)*
 
-### Compiler l'exécutable autonome (`dist\PCMopping.exe`)
-Double-cliquez sur `build.bat` (ou lancez `build.bat --nopause` en ligne de commande), ou exécutez :
-```bash
-python generate_icon.py
-python -m PyInstaller --noconfirm --onefile --windowed --name "PCMopping" ^
-    --paths "." ^
-    --icon "assets\icon.ico" ^
-    --add-data "assets\icon.ico;assets" ^
-    --hidden-import=customtkinter ^
-    --hidden-import=psutil ^
-    --hidden-import=send2trash ^
-    --hidden-import=darkdetect ^
-    --hidden-import=PIL ^
-    --collect-all=customtkinter ^
-    --exclude-module unittest ^
-    --exclude-module pydoc ^
-    --exclude-module doctest ^
-    --exclude-module pytest ^
-    --exclude-module tkinter.test ^
-    main.py
-```
+### Compiler l'installateur Windows
+Installez [Inno Setup 6](https://jrsoftware.org/isinfo.php) (outil de compilation uniquement), puis lancez `build.bat`. Le setup produit est `dist\installer\PCMopping-Setup-<version>.exe` ; le binaire portable `dist\PCMopping.exe` est également produit. GitHub Actions compile ce même installateur lors d'une publication de version.
 
 ---
 
@@ -123,14 +109,20 @@ PCMopping/
 ├── requirements.txt                # Dépendances Python
 ├── generate_icon.py                # Générateur de l'icône monochrome assets/icon.ico
 ├── setup.bat                       # Création venv + installation dépendances + lancement
-├── build.bat                       # Compilation optimisée PyInstaller -> dist\PCMopping.exe
+├── build.bat                       # PyInstaller puis création du setup Windows avec Inno Setup
 ├── .gitignore                      # Exclusions Git
+├── installer/
+│   └── PCMopping.iss               # Installation utilisateur, raccourcis et désinstallation
+├── .github/
+│   └── workflows/
+│       └── release.yml             # Compilation Windows et publication du setup sur GitHub Releases
 ├── assets/
 │   └── icon.ico                    # Icône multi-résolution (16..256 px)
 ├── pcmopping/
 │   ├── __init__.py                 # Métadonnées du package (__version__, __app_name__)
 │   ├── core/
 │   │   ├── __init__.py             # Exportations des modules cœur
+│   │   ├── ai_advisor.py            # Conseiller local explicable, entièrement hors ligne
 │   │   ├── config.py               # Configuration JSON persistante & historique
 │   │   ├── disk_analyzer.py        # Analyseur d'espace disque par dossiers, types & Top 200
 │   │   ├── lnk_parser.py           # Parseur binaire MS-SHLLINK (.lnk) pur Python
@@ -143,5 +135,5 @@ PCMopping/
 │       ├── theme.py                # Palette monochrome Sombre/Clair & styles ttk.Treeview
 │       └── tools_pages.py          # Vues Disque, Registre, Outils Système (6 onglets), Paramètres & Historique
 └── tests/
-    └── test_pcmopping.py           # Suite de tests unitaires et UI (8 tests)
+    └── test_pcmopping.py           # Suite de tests unitaires et UI
 ```

@@ -9,25 +9,18 @@ Suite de tests automatisés pour PCMopping :
   - Thème monochrome Sombre / Clair & Interface graphique (8 pages + 6 onglets Outils)
 """
 
-import json
 import os
 import struct
 import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pcmopping
 from main import _run_auto_clean
-from pcmopping.core.ai_advisor import (
-    AIReviewError,
-    LLMReviewSettings,
-    advise_file,
-    request_second_opinion,
-)
+from pcmopping.core.ai_advisor import advise_file
 from pcmopping.core.config import AppConfig
 from pcmopping.core.disk_analyzer import DiskAnalyzer
 from pcmopping.core.lnk_parser import is_broken_shortcut, resolve_lnk_target
@@ -132,53 +125,6 @@ class TestPCMopping(unittest.TestCase):
         self.assertEqual(advise_file(large_file, now=now).verdict, "À vérifier")
         self.assertEqual(advise_file(stale_cache, now=now).verdict, "Probablement inutile")
         self.assertTrue(all(0 <= advise_file(item, now=now).confidence <= 100 for item in (ghost, document, large_file, stale_cache)))
-
-    def test_llm_second_opinion_sends_only_minimal_metadata(self):
-        item = self._make_detected_file(
-            "C:\\Users\\Alice\\Documents\\secret.docx",
-            "unused_files",
-            risk="medium",
-        )
-        response = mock.MagicMock()
-        response.read.return_value = json.dumps(
-            {"message": {"content": "À vérifier : la date seule ne suffit pas."}}
-        ).encode("utf-8")
-        response_context = mock.MagicMock()
-        response_context.__enter__.return_value = response
-        settings = LLMReviewSettings(
-            provider="ollama",
-            endpoint="http://127.0.0.1:11434",
-            model="test-model",
-            api_key_env="PCMOPPING_AI_API_KEY",
-        )
-
-        with mock.patch(
-            "pcmopping.core.ai_advisor.urllib.request.urlopen",
-            return_value=response_context,
-        ) as urlopen:
-            answer = request_second_opinion(item, settings)
-
-        request = urlopen.call_args.args[0]
-        request_payload = json.loads(request.data)
-        metadata = json.loads(request_payload["messages"][1]["content"])
-        self.assertNotIn("secret.docx", request.data.decode("utf-8"))
-        self.assertIn('".docx"', request.data.decode("utf-8"))
-        self.assertNotIn("Alice", request.data.decode("utf-8"))
-        self.assertNotIn("C:\\Users", request.data.decode("utf-8"))
-        self.assertNotIn("path", metadata)
-        self.assertNotIn("content", metadata)
-        self.assertEqual(answer, "À vérifier : la date seule ne suffit pas.")
-
-    def test_remote_llm_endpoint_requires_https(self):
-        item = self._make_detected_file("C:\\Temp\\sample.tmp", "system_temp")
-        settings = LLMReviewSettings(
-            provider="openai_compatible",
-            endpoint="http://api.example.test",
-            model="test-model",
-            api_key_env="PCMOPPING_AI_API_KEY",
-        )
-        with self.assertRaises(AIReviewError):
-            request_second_opinion(item, settings)
 
     def test_human_size(self):
         self.assertEqual(human_size(0), "0 o")

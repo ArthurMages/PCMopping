@@ -83,10 +83,6 @@ class AppConfig:
     auto_backup_registry: bool = True
     secure_wipe_passes: int = 3
     scan_max_depth: int = 12
-    llm_provider: str = "disabled"
-    llm_endpoint: str = "http://127.0.0.1:11434"
-    llm_model: str = ""
-    llm_api_key_env: str = "PCMOPPING_AI_API_KEY"
     enabled_categories: Dict[str, bool] = field(
         default_factory=lambda: dict(DEFAULT_ENABLED_CATEGORIES)
     )
@@ -119,10 +115,6 @@ class AppConfig:
             raw_hist = raw.get("history")
             hist = [h for h in raw_hist if isinstance(h, dict)][:150] if isinstance(raw_hist, list) else []
 
-            llm_provider = raw.get("llm_provider", "disabled")
-            if llm_provider not in {"disabled", "ollama", "openai_compatible"}:
-                llm_provider = "disabled"
-
             return cls(
                 unused_days=max(7, int(raw.get("unused_days", 180))),
                 large_file_mb=max(10, int(raw.get("large_file_mb", 100))),
@@ -134,10 +126,6 @@ class AppConfig:
                 auto_backup_registry=bool(raw.get("auto_backup_registry", True)),
                 secure_wipe_passes=max(1, min(35, int(raw.get("secure_wipe_passes", 3)))),
                 scan_max_depth=max(2, min(32, int(raw.get("scan_max_depth", 12)))),
-                llm_provider=llm_provider,
-                llm_endpoint=str(raw.get("llm_endpoint", "http://127.0.0.1:11434"))[:2048],
-                llm_model=str(raw.get("llm_model", ""))[:200],
-                llm_api_key_env=str(raw.get("llm_api_key_env", "PCMOPPING_AI_API_KEY"))[:128],
                 enabled_categories=enabled,
                 excluded_paths=excl,
                 history=hist,
