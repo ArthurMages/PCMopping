@@ -1,5 +1,6 @@
 """
 Générateur d'icône Windows multi-résolution (assets/icon.ico) pour PCMopping.
+Design minimaliste monochrome (Noir / Blanc / Gris).
 """
 
 import os
@@ -12,23 +13,30 @@ def build_icon(output_path: str) -> None:
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Fond circulaire bleu foncé / accent dégradé
-    draw.rounded_rectangle([12, 12, 244, 244], radius=56, fill="#15202B", outline="#1D9BF0", width=10)
+    # Fond noir/obsidian minimaliste avec bordure gris zinc
+    draw.rounded_rectangle([12, 12, 244, 244], radius=56, fill="#09090B", outline="#3F3F46", width=8)
+    # Anneau intérieur discret
+    draw.rounded_rectangle([30, 30, 226, 226], radius=42, fill="#111113", outline="#27272A", width=3)
 
-    # Disque / halo central
-    draw.ellipse([48, 44, 208, 204], fill="#192734", outline="#1D9BF0", width=6)
+    # Manche géométrique incliné (blanc pur)
+    draw.line([(176, 56), (114, 134)], fill="#FAFAFA", width=16)
+    draw.ellipse([168, 48, 186, 66], fill="#FFFFFF")
 
-    # Motif balai / éclair de nettoyage géométrique net
-    # Manche diagonal
-    draw.line([(168, 60), (112, 134)], fill="#8ECDF8", width=16)
-    draw.ellipse([160, 52, 176, 68], fill="#8ECDF8")
+    # Tête horizontale minimaliste
+    draw.rounded_rectangle([66, 126, 148, 150], radius=7, fill="#FFFFFF")
 
-    # Vague / tête du balai
-    draw.polygon([(94, 122), (132, 148), (110, 196), (62, 166)], fill="#1D9BF0")
-    draw.polygon([(88, 132), (124, 156), (105, 192), (66, 166)], fill="#00BA7C")
+    # Franges géométriques en dégradé monochrome (blanc -> gris clair -> gris moyen)
+    shades = ["#FFFFFF", "#E4E4E7", "#D4D4D8", "#A1A1AA", "#71717A"]
+    for idx, x in enumerate(range(68, 140, 15)):
+        col = shades[idx % len(shades)]
+        draw.rounded_rectangle([x, 146, x + 10, 198], radius=5, fill=col)
 
-    # Étincelles
-    for sx, sy, r, col in [(74, 86, 8, "#FFD400"), (182, 148, 9, "#00E699"), (156, 186, 6, "#8ECDF8")]:
+    # Points géométriques sobres
+    for sx, sy, r, col in [
+        (74, 82, 7, "#FAFAFA"),
+        (188, 148, 8, "#D4D4D8"),
+        (166, 186, 5, "#A1A1AA"),
+    ]:
         draw.ellipse([sx - r, sy - r, sx + r, sy + r], fill=col)
 
     sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]

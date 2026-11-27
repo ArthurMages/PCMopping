@@ -7,25 +7,29 @@ echo  ================================================
 echo.
 
 echo [1/4] Verification de Python et des dependances...
-python -m pip install -r requirements.txt
+python -c "import customtkinter, psutil, send2trash, darkdetect, PIL, PyInstaller" >nul 2>&1
 if %ERRORLEVEL% neq 0 (
-    echo ERREUR : Impossible d'installer les dependances.
-    pause
-    exit /b 1
+    python -m pip install -r requirements.txt
+    if %ERRORLEVEL% neq 0 (
+        echo ERREUR : Impossible d'installer les dependances.
+        if /i "%~1" neq "--nopause" pause
+        exit /b 1
+    )
 )
 
 echo.
-echo [2/4] Generation de l'icone Windows...
+echo [2/4] Generation de l'icone PCMopping...
 python generate_icon.py
 if %ERRORLEVEL% neq 0 (
     echo ERREUR : Impossible de generer l'icone.
-    pause
+    if /i "%~1" neq "--nopause" pause
     exit /b 1
 )
 
 echo.
 echo [3/4] Compilation avec PyInstaller...
 python -m PyInstaller --noconfirm --onefile --windowed --name "PCMopping" ^
+    --paths "." ^
     --icon "assets\icon.ico" ^
     --add-data "assets\icon.ico;assets" ^
     --hidden-import=customtkinter ^
@@ -34,11 +38,16 @@ python -m PyInstaller --noconfirm --onefile --windowed --name "PCMopping" ^
     --hidden-import=darkdetect ^
     --hidden-import=PIL ^
     --collect-all=customtkinter ^
+    --exclude-module unittest ^
+    --exclude-module pydoc ^
+    --exclude-module doctest ^
+    --exclude-module pytest ^
+    --exclude-module tkinter.test ^
     main.py
 
 if %ERRORLEVEL% neq 0 (
     echo ERREUR : La compilation PyInstaller a echoue.
-    pause
+    if /i "%~1" neq "--nopause" pause
     exit /b 1
 )
 
@@ -52,4 +61,4 @@ echo  ================================================
 echo   Succes ! Executable pret : dist\PCMopping.exe
 echo  ================================================
 echo.
-pause
+if /i "%~1" neq "--nopause" pause
