@@ -286,7 +286,7 @@ class TestPCMopping(unittest.TestCase):
             self.assertGreaterEqual(written, 0)
             self.assertIsInstance(msg, str)
 
-        self.assertEqual(pcmopping.__version__, "1.1.2")
+        self.assertEqual(pcmopping.__version__, "1.1.3")
         self.assertEqual(pcmopping.__app_name__, "PCMopping")
         root_main = _resolve_root_entrypoint()
         self.assertIsNotNone(root_main)
@@ -735,15 +735,31 @@ class TestPCMopping(unittest.TestCase):
         self.assertEqual(advise_file(old_setup, now=now).verdict, "Probablement inutile")
 
     def test_setup_and_uninstall_wizard_ui_smoke(self):
+        from pcmopping.core.installer_ops import APP_EXE_NAME
         from pcmopping.ui.setup_wizard import SetupWizardApp, UninstallWizardApp
         from pcmopping.ui.theme import COLORS, get_theme_mode, set_theme_mode
 
         orig_theme = get_theme_mode()
         with tempfile.TemporaryDirectory() as tmp:
             custom_target = os.path.join(tmp, "Apps", "PCMopping")
+            mock_desktop = os.path.join(tmp, "Desktop")
+            mock_sm = os.path.join(tmp, "StartMenu")
+            mock_zip = os.path.join(tmp, "payload.zip")
+            with zipfile.ZipFile(mock_zip, "w") as zf:
+                zf.writestr(APP_EXE_NAME, b"MZ-MOCK")
+                zf.writestr("_internal/marker.txt", "ok")
+
             with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "APPDATA": tmp}, clear=False):
-                setup = SetupWizardApp(payload_zip="", initial_install_dir=custom_target)
-                setup.update()
+                setup = SetupWizardApp(payload_zip=mock_zip, initial_install_dir=custom_target)
+                deadline = time.time() + 1.5
+                while time.time() < deadline:
+                    setup.update()
+                    if setup.winfo_viewable() == 1:
+                        break
+                    time.sleep(0.05)
+
+                self.assertEqual(setup.state(), "normal")
+                self.assertEqual(setup.winfo_viewable(), 1)
                 self.assertEqual(setup.install_dir_var.get(), custom_target)
                 self.assertTrue(setup.desktop_shortcut_var.get())
                 self.assertTrue(setup.start_menu_shortcut_var.get())
@@ -755,15 +771,110 @@ class TestPCMopping(unittest.TestCase):
                 setup.update()
                 self.assertNotEqual(toggled_bg, COLORS["bg_dark"])
                 self.assertEqual(setup.install_dir_var.get(), custom_target)
+
+                # Exécution réelle du workflow UI d'installation de bout en bout (isolée sans HKCU)
+                with (
+                    patch("pcmopping.core.installer_ops.get_desktop_dir", return_value=mock_desktop),
+                    patch("pcmopping.core.installer_ops.get_start_menu_programs_dir", return_value=mock_sm),
+                    patch("pcmopping.core.installer_ops._select_uninstall_hive", return_value=0),
+                ):
+                    setup._start_install()
+                    inst_deadline = time.time() + 10.0
+                    while setup._step != "done" and time.time() < inst_deadline:
+                        setup.update()
+                        time.sleep(0.03)
+                self.assertEqual(setup._step, "done")
+                self.assertEqual(setup._install_error, "")
+                self.assertTrue(os.path.isfile(os.path.join(custom_target, APP_EXE_NAME)))
+                self.assertTrue(os.path.isfile(os.path.join(mock_desktop, "PCMopping.lnk")))
+                self.assertTrue(os.path.isfile(os.path.join(mock_sm, "PCMopping", "PCMopping.lnk")))
                 setup.destroy()
 
-                os.makedirs(custom_target, exist_ok=True)
                 uninst = UninstallWizardApp(custom_target)
-                uninst.update()
+                u_deadline = time.time() + 1.5
+                while time.time() < u_deadline:
+                    uninst.update()
+                    if uninst.winfo_viewable() == 1:
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(uninst.winfo_viewable(), 1)
                 uninst._toggle_theme()
                 uninst.update()
+                with (
+                    patch("pcmopping.core.installer_ops.get_desktop_dir", return_value=mock_desktop),
+                    patch("pcmopping.core.installer_ops.get_start_menu_programs_dir", return_value=mock_sm),
+                    patch("pcmopping.core.installer_ops._delete_reg_key_if_present"),
+                ):
+                    uninst._run_uninstall()
+                self.assertTrue(uninst._done)
+                self.assertFalse(os.path.exists(custom_target))
+                self.assertFalse(os.path.exists(os.path.join(mock_desktop, "PCMopping.lnk")))
                 uninst.destroy()
             set_theme_mode(orig_theme)
+
+    def test_cloud_placeholders_atomic_persistence_and_cli(self):
+        from types import SimpleNamespace
+
+        from pcmopping.ui.theme import load_ui_theme, save_ui_theme
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cloud_file = os.path.join(tmp, "placeholder.tmp")
+            with open(cloud_file, "wb") as f:
+                f.write(b"placeholder")
+            fake_stat = SimpleNamespace(
+                st_mode=0o100644,
+                st_size=4096,
+                st_mtime=time.time() - 86400,
+                st_atime=time.time() - 86400,
+                st_ctime=time.time() - 86400,
+                st_file_attributes=0x00400000,  # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
+            )
+            fake_entry = SimpleNamespace(
+                path=cloud_file,
+                name="placeholder.tmp",
+                is_symlink=lambda: False,
+                stat=lambda follow_symlinks=False: fake_stat,
+            )
+            with patch.dict(os.environ, {"LOCALAPPDATA": tmp, "APPDATA": tmp}, clear=False):
+                cfg = AppConfig.load()
+                cfg.unused_days = 45
+                cfg.save()
+                loaded = AppConfig.load()
+                self.assertEqual(loaded.unused_days, 45)
+
+                save_ui_theme("light")
+                self.assertEqual(load_ui_theme(), "light")
+                save_ui_theme("dark")
+                self.assertEqual(load_ui_theme(), "dark")
+
+                # Vérifie qu'un placeholder cloud OneDrive est toujours détecté & ignoré par le scanner
+                _, is_reparse, is_cloud = Scanner._entry_flags(fake_entry)
+                self.assertFalse(is_reparse)
+                self.assertTrue(is_cloud)
+
+            # Vérifie le point d'entrée CLI --auto-clean en sous-processus réel sur dossier isolé
+            scan_box = os.path.join(tmp, "cli_scan_box")
+            os.makedirs(scan_box, exist_ok=True)
+            cli_junk = os.path.join(scan_box, "stale.tmp")
+            with open(cli_junk, "wb") as f:
+                f.write(b"stale-tmp-data")
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py"),
+                    "--auto-clean",
+                    "--path",
+                    scan_box,
+                ],
+                env={**os.environ, "LOCALAPPDATA": tmp, "APPDATA": tmp, "TEMP": tmp, "TMP": tmp},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("PCMopping Auto-Clean:", proc.stdout)
+            self.assertFalse(os.path.exists(cli_junk))
 
 
 if __name__ == "__main__":

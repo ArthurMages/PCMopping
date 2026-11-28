@@ -137,6 +137,7 @@ def _run_uninstall(silent: bool = False) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="PCMopping - Suite de nettoyage Windows")
     parser.add_argument("--auto-clean", action="store_true", help="Exécute un nettoyage rapide silencieux")
+    parser.add_argument("--path", action="append", help="Dossier cible optionnel pour --auto-clean")
     parser.add_argument("--uninstall", action="store_true", help="Désinstalle PCMopping de ce poste")
     parser.add_argument("--silent", action="store_true", help="Mode silencieux (avec --uninstall)")
     args, _ = parser.parse_known_args()
@@ -153,6 +154,8 @@ def main() -> None:
         sys.exit(_run_uninstall(silent=args.silent))
 
     if args.auto_clean:
+        if args.path:
+            sys.exit(_run_auto_clean(mode="custom", custom_paths=args.path))
         sys.exit(_run_auto_clean())
 
     from pcmopping.ui.app import PCMoppingApp

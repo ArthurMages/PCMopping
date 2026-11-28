@@ -329,13 +329,6 @@ class SetupWizardApp(ctk.CTk):
                 self._install_btn.configure(state="disabled")
             return
 
-        writable, werr = can_write_install_dir(norm_dir)
-        if not writable:
-            self._status_lbl.configure(text=werr, text_color=COLORS["text_primary"])
-            if self._install_btn and self._install_btn.winfo_exists():
-                self._install_btn.configure(state="disabled")
-            return
-
         free_txt = ""
         try:
             probe = norm_dir

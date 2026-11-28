@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -170,14 +171,22 @@ def can_write_install_dir(install_dir: str) -> Tuple[bool, str]:
     if not probe_dir or not os.path.isdir(probe_dir):
         return False, "Lecteur ou dossier parent introuvable."
 
+    probe_file = os.path.join(probe_dir, f".pcm_probe_{os.getpid()}_{secrets.token_hex(4)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     try:
-        with tempfile.TemporaryFile(dir=probe_dir, prefix=".pcm_probe_"):
-            pass
+        fd = os.open(probe_file, flags, 0o600)
+        os.close(fd)
         return True, ""
     except PermissionError:
         return False, "Droits administrateur requis pour écrire dans cet emplacement. Choisissez un dossier utilisateur ou relancez en administrateur."
     except OSError as exc:
         return False, f"Emplacement inaccessible en écriture : {exc}"
+    finally:
+        if os.path.exists(probe_file):
+            try:
+                os.remove(probe_file)
+            except OSError:
+                pass
 
 
 def find_bundled_payload() -> Optional[str]:
