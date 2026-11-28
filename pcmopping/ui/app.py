@@ -927,15 +927,15 @@ class ResultsPage(ctk.CTkFrame):
     """Affiche TOUS les fichiers détectés avec recherche, filtres, tri, inspection et suppression."""
 
     _COL_SPECS = [
-        ("sel", "☑", 46, "center"),
-        ("name", "Nom", 210, "w"),
-        ("category", "Catégorie", 225, "w"),
-        ("size", "Taille", 100, "e"),
-        ("modified", "Modifié", 155, "center"),
-        ("risk", "Risque", 105, "center"),
-        ("advice", "Conseil local", 190, "w"),
-        ("reason", "Raison de détection", 260, "w"),
-        ("path", "Chemin complet", 420, "w"),
+        ("sel", "☑", 40, "center"),
+        ("name", "Nom", 165, "w"),
+        ("category", "Catégorie", 165, "w"),
+        ("size", "Taille", 86, "e"),
+        ("modified", "Modifié", 126, "center"),
+        ("risk", "Risque", 72, "center"),
+        ("advice", "Conseil local", 185, "w"),
+        ("reason", "Raison de détection", 250, "w"),
+        ("path", "Chemin complet", 400, "w"),
     ]
 
     def __init__(self, parent, app: PCMoppingApp):

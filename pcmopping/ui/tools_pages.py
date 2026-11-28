@@ -2054,22 +2054,24 @@ class QuarantinePage(ctk.CTkFrame):
                 **secondary_btn_kwargs(),
                 command=lambda item_id=item.item_id: self._purge(item_id),
             ).pack(side="left", padx=3)
+            text_col = ctk.CTkFrame(content, fg_color="transparent")
+            text_col.pack(side="left", fill="both", expand=True)
             ctk.CTkLabel(
-                content,
+                text_col,
                 text=f"{item.filename}  •  {item.category_id}  •  {human_size(item.size)}  •  risque {item.risk}",
                 font=FONTS["small_bold"],
                 text_color=COLORS["text_primary"],
                 anchor="w",
-            ).pack(side="left", fill="x", expand=True)
+            ).pack(anchor="w", fill="x")
             ctk.CTkLabel(
-                content,
+                text_col,
                 text=f"Origine : {item.original_path}\nMis en quarantaine : {item.quarantined_at}  •  Expire : {item.expires_at}",
                 font=FONTS["tiny"],
                 text_color=COLORS["text_muted"],
                 anchor="w",
                 justify="left",
-                wraplength=860,
-            ).pack(anchor="w", fill="x", pady=(5, 0))
+                wraplength=620,
+            ).pack(anchor="w", fill="x", pady=(4, 0))
 
     def _restore(self, item_id: str) -> None:
         try:
