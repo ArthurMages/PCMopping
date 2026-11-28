@@ -13,6 +13,13 @@ if TYPE_CHECKING:
     from pcmopping.core.config import AppConfig
 
 
+def _ensure_stdio() -> None:
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
 def _enable_dpi_awareness() -> None:
     if os.name == "nt":
         try:
@@ -139,6 +146,7 @@ def main() -> None:
         if base_dir not in sys.path:
             sys.path.insert(0, base_dir)
 
+    _ensure_stdio()
     _enable_dpi_awareness()
 
     if args.uninstall:

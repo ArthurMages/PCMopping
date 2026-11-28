@@ -12,14 +12,34 @@ echo   PCMopping - Compilation EXE et Installateur Windows
 echo ============================================================
 echo.
 
-set "PY=python"
-if exist "venv\Scripts\python.exe" set "PY=venv\Scripts\python.exe"
+set "PY="
+for %%C in ("venv\Scripts\python.exe" "..\.venv\Scripts\python.exe") do (
+    if not defined PY if exist "%%~C" (
+        "%%~C" installer\pack_payload.py --check-env >nul 2>&1
+        if not errorlevel 1 set "PY=%%~fC"
+    )
+)
+if not defined PY (
+    python installer\pack_payload.py --check-env >nul 2>&1
+    if not errorlevel 1 set "PY=python"
+)
+if not defined PY (
+    py -3 installer\pack_payload.py --check-env >nul 2>&1
+    if not errorlevel 1 (
+        echo [ERREUR] Utilisez un environnement virtuel sain ^(ex: py -3 -m venv venv^) car le Python par defaut est incomplet.
+    ) else (
+        echo [ERREUR] Aucun interpreteur Python sain detecte ^(verifier la stdlib, notamment typing.py^).
+    )
+    goto :fail
+)
 
-for /f "delims=" %%V in ('%PY% installer\pack_payload.py --version') do set "APP_VERSION=%%V"
+echo [*] Interpreteur retenu : "%PY%"
+
+for /f "usebackq delims=" %%V in (`"%PY%" installer\pack_payload.py --version`) do set "APP_VERSION=%%V"
 if "%APP_VERSION%"=="" goto :fail
 echo [*] Version detectee : %APP_VERSION%
 
-%PY% -c "import customtkinter, psutil, send2trash, darkdetect, PIL, PyInstaller" >nul 2>&1
+"%PY%" -c "import customtkinter, psutil, send2trash, darkdetect, PIL, PyInstaller" >nul 2>&1
 if errorlevel 1 (
     echo [*] Installation des dependances Python...
     "%PY%" -m pip install -r requirements.txt pyinstaller
@@ -29,7 +49,7 @@ if errorlevel 1 (
     )
 )
 
-echo [1/4] Generation de l'icone monochrome assets\icon.ico...
+echo [1/5] Generation de l'icone monochrome assets\icon.ico...
 "%PY%" generate_icon.py
 if errorlevel 1 (
     echo [ERREUR] Echec de generate_icon.py.
@@ -40,7 +60,7 @@ if exist "build" rmdir /s /q "build"
 if exist "dist\app" rmdir /s /q "dist\app"
 if exist "dist\installer" rmdir /s /q "dist\installer"
 
-echo [2/4] Compilation de l'application locale (dist\app\PCMopping\PCMopping.exe)...
+echo [2/5] Compilation de l'application locale (dist\app\PCMopping\PCMopping.exe)...
 "%PY%" -m PyInstaller ^
     --noconfirm ^
     --clean ^
@@ -65,14 +85,14 @@ if errorlevel 1 (
     goto :fail
 )
 
-echo [3/4] Creation de l'archive embarquee (build\payload.zip)...
+echo [3/5] Creation de l'archive embarquee (build\payload.zip)...
 "%PY%" installer\pack_payload.py "%CD%\dist\app\PCMopping" "%CD%\build\payload.zip"
 if errorlevel 1 (
     echo [ERREUR] Echec de la creation de payload.zip.
     goto :fail
 )
 
-echo [4/4] Compilation de l'installateur Windows (dist\installer\PCMopping-Setup-%APP_VERSION%.exe)...
+echo [4/5] Compilation de l'installateur Windows (dist\installer\PCMopping-Setup-%APP_VERSION%.exe)...
 "%PY%" -m PyInstaller ^
     --noconfirm ^
     --clean ^
@@ -94,6 +114,12 @@ if errorlevel 1 (
     echo [ERREUR] Echec de la compilation de l'installateur.
     goto :fail
 )
+
+echo [5/5] Verification de l'integrite des binaires compiles...
+"%PY%" installer\pack_payload.py --verify-exe "%CD%\dist\app\PCMopping\PCMopping.exe"
+if errorlevel 1 goto :fail
+"%PY%" installer\pack_payload.py --verify-exe "%CD%\dist\installer\PCMopping-Setup-%APP_VERSION%.exe"
+if errorlevel 1 goto :fail
 
 if exist "build" rmdir /s /q "build"
 

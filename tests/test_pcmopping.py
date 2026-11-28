@@ -286,7 +286,7 @@ class TestPCMopping(unittest.TestCase):
             self.assertGreaterEqual(written, 0)
             self.assertIsInstance(msg, str)
 
-        self.assertEqual(pcmopping.__version__, "1.1.1")
+        self.assertEqual(pcmopping.__version__, "1.1.2")
         self.assertEqual(pcmopping.__app_name__, "PCMopping")
         root_main = _resolve_root_entrypoint()
         self.assertIsNotNone(root_main)
@@ -692,6 +692,29 @@ class TestPCMopping(unittest.TestCase):
                 deleted, _, _ = shred_path(target, passes=1)
                 self.assertEqual(deleted, 0)
             self.assertTrue(os.path.isfile(secret))
+
+    def test_windowed_none_stdio_guards(self):
+        import main as app_main
+        import setup_main
+        from pcmopping.ui import ensure_stdio_streams
+
+        orig_out, orig_err = sys.stdout, sys.stderr
+        try:
+            for fn in (ensure_stdio_streams, app_main._ensure_stdio, setup_main._ensure_stdio):
+                sys.stdout = None
+                sys.stderr = None
+                fn()
+                self.assertIsNotNone(sys.stdout)
+                self.assertIsNotNone(sys.stderr)
+                sys.stderr.write("windowed ok\n")
+        finally:
+            for s in (sys.stdout, sys.stderr):
+                if s is not None and s not in (orig_out, orig_err):
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+            sys.stdout, sys.stderr = orig_out, orig_err
 
     def test_ai_advisor_extensions_and_old_installers(self):
         now = 2_000_000_000.0
