@@ -1,0 +1,65 @@
+name: Signaler un bug
+description: Signaler un dysfonctionnement, une erreur d'interface ou un problème de packaging.
+title: "[Bug] : "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Merci de prendre le temps de décrire le problème avec précision.
+        Pour les failles de sécurité, passez par **Security Advisories** plutôt que par une issue publique.
+  - type: input
+    id: app_version
+    attributes:
+      label: Version de PCMopping
+      placeholder: "ex. 1.1.4"
+    validations:
+      required: true
+  - type: dropdown
+    id: install_mode
+    attributes:
+      label: Mode de lancement
+      options:
+        - Installateur Windows (PCMopping-Setup-*.exe)
+        - Exécutable local (PCMopping.exe)
+        - Lancement depuis les sources Python
+    validations:
+      required: true
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Version de Windows
+      options:
+        - Windows 11
+        - Windows 10
+        - Autre
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Description du problème
+      description: Expliquez clairement ce qui s'est passé.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Étapes pour reproduire
+      placeholder: |
+        1. Lancer PCMopping
+        2. Ouvrir l'onglet...
+        3. Cliquer sur...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Comportement attendu vs observé
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Journaux / captures (sans données personnelles)
+      description: Pensez à masquer tout nom d'utilisateur ou chemin sensible avant publication.

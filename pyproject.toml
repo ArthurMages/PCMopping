@@ -51,6 +51,9 @@ pcmopping-setup = "setup_main:main"
 [project.urls]
 Homepage = "https://github.com/ArthurMages/PCMopping"
 Repository = "https://github.com/ArthurMages/PCMopping.git"
+Issues = "https://github.com/ArthurMages/PCMopping/issues"
+Changelog = "https://github.com/ArthurMages/PCMopping/blob/main/CHANGELOG.md"
+Releases = "https://github.com/ArthurMages/PCMopping/releases"
 
 [tool.setuptools]
 py-modules = ["main", "setup_main"]

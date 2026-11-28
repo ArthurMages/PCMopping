@@ -8,7 +8,7 @@ import os
 from PIL import Image, ImageDraw
 
 
-def build_icon(output_path: str) -> None:
+def build_icon(output_path: str, png_output_path: str | None = None) -> None:
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     size = 256
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -42,9 +42,14 @@ def build_icon(output_path: str) -> None:
 
     sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
     img.save(output_path, format="ICO", sizes=sizes)
+    if png_output_path:
+        os.makedirs(os.path.dirname(png_output_path), exist_ok=True)
+        img.save(png_output_path, format="PNG")
 
 
 if __name__ == "__main__":
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
-    build_icon(out)
-    print(f"Icon generated: {out}")
+    assets_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+    out = os.path.join(assets_dir, "icon.ico")
+    png_out = os.path.join(assets_dir, "icon.png")
+    build_icon(out, png_out)
+    print(f"Icon generated: {out} and {png_out}")

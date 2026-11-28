@@ -1,0 +1,26 @@
+name: Proposer une amélioration
+description: Suggérer une nouvelle fonctionnalité ou une amélioration d'ergonomie.
+title: "[Feature] : "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: Besoin / cas d'usage
+      description: Quel problème cette évolution résout-elle ?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposition
+      description: Décrivez le comportement souhaité dans l'application, la CLI ou l'installateur.
+    validations:
+      required: true
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Cohérence avec le projet
+      options:
+        - label: Fonctionnement 100 % local (aucune télémétrie ni dépendance cloud obligatoire)
+        - label: UI fidèle au design minimaliste Noir / Blanc / Gris (Jour & Nuit)
