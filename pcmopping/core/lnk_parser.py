@@ -259,7 +259,7 @@ def is_broken_shortcut(lnk_path: str) -> Tuple[bool, Optional[str]]:
         return False, target
 
     try:
-        os.stat(target)
+        os.stat(_wow64_native_path(target))
         return False, target
     except (FileNotFoundError, NotADirectoryError):
         return True, target
@@ -267,6 +267,20 @@ def is_broken_shortcut(lnk_path: str) -> Tuple[bool, Optional[str]]:
         # Accès refusé (ACL / WindowsApps / sandbox) : ne jamais considérer comme cassé
         return False, target
     except OSError as exc:
-        if getattr(exc, "winerror", None) in (2, 3, 21) or exc.errno in (errno.ENOENT, errno.ENOTDIR):
+        # winerror 21 (ERROR_NOT_READY) = disque BitLocker verrouillé, en veille ou lecteur vide :
+        # la cible existe peut-être, le raccourci n'est donc PAS fantôme.
+        if getattr(exc, "winerror", None) in (2, 3) or exc.errno in (errno.ENOENT, errno.ENOTDIR):
             return True, target
         return False, target
+
+
+def _wow64_native_path(path: str) -> str:
+    """Contourne la redirection WOW64 : un Python 32 bits voit SysWOW64 à la place de System32."""
+    if os.name != "nt" or struct.calcsize("P") != 4:
+        return path
+    windir = os.environ.get("WINDIR", "C:\\Windows")
+    sys32 = os.path.join(windir, "System32")
+    sysnative = os.path.join(windir, "Sysnative")
+    if os.path.normcase(path).startswith(os.path.normcase(sys32) + "\\") and os.path.isdir(sysnative):
+        return sysnative + path[len(sys32):]
+    return path
