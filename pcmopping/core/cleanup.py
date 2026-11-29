@@ -26,6 +26,42 @@ class CleanupResult:
     quarantined_item: QuarantinedItem | None = None
 
 
+def _norm(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def protect_last_copies(items: "list[DetectedFile]") -> tuple["list[DetectedFile]", list[str]]:
+    """Retire d'un lot les doublons dont l'original ne survivrait pas au nettoyage.
+
+    Un doublon n'est supprimable que si son original reste sur le disque. Si l'original est
+    lui-même dans le lot (par ex. coché comme « inutilisé » ou « gros fichier »), a disparu,
+    ou a changé de taille depuis l'analyse, le doublon est conservé : c'est peut-être la
+    dernière copie du contenu.
+    """
+    selected = {_norm(it.path) for it in items}
+    kept: list[DetectedFile] = []
+    skipped: list[str] = []
+    for it in items:
+        if it.category_id == "duplicate_files":
+            original = it.extra or ""
+            reason = ""
+            if not original:
+                reason = "original inconnu"
+            elif _norm(original) in selected:
+                reason = "l'original est aussi sélectionné"
+            else:
+                try:
+                    if os.path.getsize(original) != it.size:
+                        reason = "l'original a été modifié depuis l'analyse"
+                except OSError:
+                    reason = "l'original n'existe plus"
+            if reason:
+                skipped.append(f"{os.path.basename(it.path)} : conservé (dernière copie — {reason})")
+                continue
+        kept.append(it)
+    return kept, skipped
+
+
 def clean_detected_item(
     item: "DetectedFile",
     mode: str,
@@ -37,6 +73,15 @@ def clean_detected_item(
     policy.check_deletion_mode(mode)
     if not os.path.lexists(item.path):
         raise FileNotFoundError(item.path)
+    if item.category_id == "duplicate_files":
+        # Dernière vérification juste avant l'action (l'original a pu être supprimé entre-temps)
+        original = item.extra or ""
+        try:
+            original_ok = bool(original) and _norm(original) != _norm(item.path) and os.path.getsize(original) == item.size
+        except OSError:
+            original_ok = False
+        if not original_ok:
+            raise CleanupError("Doublon conservé : son original est introuvable ou a changé.")
     if mode == "quarantine":
         quarantined = quarantine_item(item, retention_days=retention_days)
         return CleanupResult(bytes_freed=0, quarantined_item=quarantined)

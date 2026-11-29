@@ -18,6 +18,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import threading
 import time
 import winreg
@@ -76,15 +77,32 @@ def format_age_days(ts: float, now: Optional[float] = None) -> str:
     return f"{days / 365.0:.1f} ans"
 
 
-def get_local_drives() -> List[str]:
-    """Retourne les lecteurs fixes locaux disponibles sous Windows."""
+_DRIVES_CACHE: Tuple[float, List[str]] = (0.0, [])
+_DRIVES_CACHE_TTL = 20.0
+_DRIVES_LOCK = threading.Lock()
+
+
+def get_local_drives(max_age: float = _DRIVES_CACHE_TTL) -> List[str]:
+    """Retourne les lecteurs locaux (fixes/amovibles) disponibles sous Windows.
+
+    Les lecteurs réseau et CD-ROM sont exclus : un partage réseau déconnecté peut bloquer
+    l'interface plusieurs secondes et une analyse complète ne doit jamais nettoyer un NAS.
+    Le résultat est mis en cache quelques secondes car il est demandé à chaque navigation.
+    """
+    global _DRIVES_CACHE
+    now = time.monotonic()
+    with _DRIVES_LOCK:
+        stamp, cached = _DRIVES_CACHE
+        if cached and now - stamp < max_age:
+            return list(cached)
+
     drives: List[str] = []
     try:
         import psutil
 
         for part in psutil.disk_partitions(all=False):
             opts = (part.opts or "").lower()
-            if "cdrom" in opts:
+            if "cdrom" in opts or "remote" in opts:
                 continue
             if part.mountpoint and os.path.exists(part.mountpoint):
                 drives.append(part.mountpoint)
@@ -94,7 +112,22 @@ def get_local_drives() -> List[str]:
         sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
         if os.path.exists(sys_drive):
             drives.append(sys_drive)
+    with _DRIVES_LOCK:
+        _DRIVES_CACHE = (time.monotonic(), list(drives))
     return drives
+
+
+def _file_age_reference(st: os.stat_result) -> float:
+    """Horodatage le plus récent entre modification et création (création = st_birthtime/ctime sous Windows).
+
+    Un installateur qui extrait une archive dans %TEMP% conserve les dates de modification
+    d'origine (parfois anciennes) : seule la date de création révèle que le fichier est neuf.
+    """
+    mtime = st.st_mtime
+    birth = getattr(st, "st_birthtime", None)
+    if birth is None and os.name == "nt":
+        birth = st.st_ctime
+    return max(mtime, birth or 0.0)
 
 
 def get_recycle_bin_info() -> Tuple[int, int]:
@@ -275,8 +308,19 @@ _TEMP_EXTS = {".tmp", ".temp", ".~tmp"}
 _INCOMPLETE_EXTS = {".crdownload", ".part", ".partial", ".opdownload", ".!ut", ".bc!", ".aria2", ".tmpdownload"}
 _LOG_EXTS = {".log", ".etl"}
 _DUMP_EXTS = {".dmp", ".mdmp", ".hdmp", ".wer"}
-_BACKUP_EXTS = {".bak", ".backup", ".old", ".orig", ".save", ".sav"}
+# NB : ".sav" / ".save" ne sont PAS des sauvegardes résiduelles : ce sont des sauvegardes
+# de jeux vidéo (Skyrim, Stardew, émulateurs…) ou des données SPSS. Ne jamais les proposer.
+_BACKUP_EXTS = {".bak", ".backup", ".old", ".orig"}
 _INSTALLER_EXTS = {".exe", ".msi", ".msix", ".msixbundle", ".appx", ".iso", ".cab"}
+_BINARY_EXTS = (".exe", ".dll", ".sys")
+
+# Âges minimaux avant de proposer un élément : évite de supprimer un fichier en cours
+# d'écriture (installateur qui extrait dans %TEMP%, téléchargement en pause, journal actif…).
+_MIN_TEMP_AGE_SEC = 24 * 3600
+_MIN_RUNTIME_TEMP_AGE_SEC = 7 * 24 * 3600
+_MIN_INCOMPLETE_AGE_SEC = 7 * 24 * 3600
+_MIN_ACTIVE_AGE_SEC = 24 * 3600
+_MAX_OFFICE_LOCK_SIZE = 4096
 
 _EMPTY_SAFE_NAMES = {
     "__init__.py",
@@ -289,9 +333,47 @@ _EMPTY_SAFE_NAMES = {
     "py.typed",
     ".nojekyll",
     "nul",
+    "lock",
+    "_success",
+    "done",
+    "portable",
+    "portable.txt",
+    "portable.dat",
+    "portable.ini",
+    "cachedir.tag",
+}
+# Fichiers vides servant de marqueurs/verrous à des applications : leur présence compte.
+_EMPTY_SAFE_EXTS = {
+    ".lock", ".lck", ".pid", ".marker", ".flag", ".stamp", ".keep", ".ok", ".done",
+    ".sentinel", ".ready", ".pyi", ".installed", ".portable",
 }
 _META_JUNK_EXACT = {"thumbs.db", ".ds_store", "ehthumbs.db", "ehthumbs_vista.db"}
-_PROTECTED_SENSITIVE_EXTS = {".kdbx", ".kdb", ".ppk", ".pem", ".pfx", ".p12", ".gpg"}
+_PROTECTED_SENSITIVE_EXTS = {
+    ".kdbx", ".kdb", ".ppk", ".pem", ".pfx", ".p12", ".gpg", ".asc", ".key", ".jks",
+    ".keystore", ".ovpn", ".psafe3", ".opvault", ".1pux", ".1pif", ".wallet", ".p7b",
+    ".cer", ".crt", ".der", ".age",
+}
+_PROTECTED_SENSITIVE_NAMES = {
+    "wallet.dat", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "known_hosts",
+    "authorized_keys", "credentials", ".env", ".netrc", "_netrc", ".pgpass",
+    "key3.db", "key4.db", "logins.json", "cert9.db", "login data",
+}
+# Marqueurs d'un projet de développement : à l'intérieur, un fichier vide, un dossier vide
+# ou un fichier « ancien » fait partie du projet et ne doit pas être proposé.
+_PROJECT_MARKER_NAMES = {
+    ".git", ".hg", ".svn", "pyproject.toml", "setup.py", "setup.cfg", "package.json",
+    "cargo.toml", "go.mod", "pom.xml", "build.gradle", "build.gradle.kts", "cmakelists.txt",
+    "makefile", "composer.json", "gemfile", "pubspec.yaml", "mix.exs", "deno.json",
+}
+_PROJECT_MARKER_EXTS = (".sln", ".csproj", ".vcxproj", ".xcodeproj", ".uproject", ".godot")
+_SAVE_HINT_NAMES = {
+    "save", "saves", "savegames", "savegame", "saved games", "savedata", "saved", "userdata",
+    "profiles", "worlds", "screenshots",
+}
+_SAVE_HINT_EXTS = (".sav", ".save", ".ess", ".fos", ".lsv", ".sl2", ".srm", ".state")
+# Catégories qui, détectées dans un dossier personnel, ne sont pas cochées par défaut quand
+# le conseiller local estime le fichier important (Documents, Bureau, extension de document…).
+_USER_TREE_REVIEW_CATEGORIES = {"empty_files", "empty_dirs", "system_temp", "log_files", "crash_dumps", "backup_files"}
 _CRITICAL_SYSTEM_FILENAMES = {
     "desktop.ini",
     "ntuser.dat",
@@ -331,6 +413,13 @@ _SKIP_DIR_NAMES_LOWER = {
     "$recycle.bin",
     "system volume information",
     "winsxs",
+    "$windows.~bt",
+    "$windows.~ws",
+    "$sysreset",
+    "$getcurrent",
+    "$winreagent",
+    "msocache",
+    "config.msi",
 }
 
 _ENV_DIR_NAMES = {
@@ -344,6 +433,16 @@ _ENV_DIR_NAMES = {
     ".cargo",
     ".gradle",
     ".m2",
+    # Profils d'autres utilisateurs, installations sur d'autres disques, bibliothèques de jeux
+    "appdata",
+    "programdata",
+    "program files",
+    "program files (x86)",
+    "windowsapps",
+    "steamapps",
+    "steamlibrary",
+    "epic games",
+    "xboxgames",
 }
 
 _DEV_CACHE_DIR_NAMES = {
@@ -523,6 +622,23 @@ def _build_protected_prefixes() -> Tuple[str, ...]:
         os.path.join(userprofile, ".kube"),
         os.path.join(userprofile, ".azure"),
     ]
+    return tuple(os.path.normcase(os.path.normpath(p)) for p in raw if p) + _build_self_prefixes()
+
+
+def _build_self_prefixes() -> Tuple[str, ...]:
+    """Emplacements de PCMopping lui-même : jamais proposés, même depuis les zones Temp."""
+    userprofile = os.environ.get("USERPROFILE", os.path.expanduser("~"))
+    localappdata = os.environ.get("LOCALAPPDATA", os.path.join(userprofile, "AppData", "Local"))
+    appdata = os.environ.get("APPDATA", os.path.join(userprofile, "AppData", "Roaming"))
+    raw = [
+        # Audit, quarantaine, configuration, sauvegardes .reg
+        os.path.join(localappdata, "PCMopping"),
+        os.path.join(appdata, "PCMopping"),
+    ]
+    # Exécutable PyInstaller en cours : son dossier d'extraction (_MEI*) vit dans %TEMP%
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        raw.append(meipass)
     return tuple(os.path.normcase(os.path.normpath(p)) for p in raw if p)
 
 
@@ -915,9 +1031,10 @@ def _collect_installed_app_tokens() -> Tuple[Set[str], Set[str]]:
         except OSError:
             pass
 
+    programdata = os.environ.get("PROGRAMDATA", os.path.join(sys_drive, "ProgramData"))
     for sm_dir in (
         os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs"),
-        os.path.join(os.environ.get("PROGRAMDATA", os.path.join(sys_drive, "ProgramData")), "Microsoft", "Windows", "Start Menu", "Programs"),
+        os.path.join(programdata, "Microsoft", "Windows", "Start Menu", "Programs"),
     ):
         if os.path.isdir(sm_dir):
             try:
@@ -927,7 +1044,86 @@ def _collect_installed_app_tokens() -> Tuple[Set[str], Set[str]]:
             except OSError:
                 pass
 
+    # Jeux installés hors Program Files (bibliothèques Steam secondaires, Epic Games) :
+    # leurs sauvegardes dans AppData ne doivent pas passer pour des résidus.
+    for game_name in _discover_game_names(programdata):
+        _tokenize_app_name(game_name, app_tokens)
+        app_tokens.add(re.sub(r"[^a-z0-9]", "", game_name.lower()))
+
     return exe_stems, app_tokens
+
+
+_STEAM_PATH_RE = re.compile(r'"path"\s+"([^"]+)"', re.IGNORECASE)
+
+
+def _discover_game_names(programdata: str) -> List[str]:
+    """Liste les noms de jeux Steam (toutes bibliothèques) et Epic Games installés."""
+    names: List[str] = []
+    steam_roots: List[str] = []
+    sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
+    for base in (
+        os.environ.get("ProgramFiles(x86)", os.path.join(sys_drive, "Program Files (x86)")),
+        os.environ.get("ProgramFiles", os.path.join(sys_drive, "Program Files")),
+    ):
+        steam_roots.append(os.path.join(base, "Steam"))
+    if os.name == "nt":
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+                val, _ = winreg.QueryValueEx(key, "SteamPath")
+                if isinstance(val, str) and val.strip():
+                    steam_roots.insert(0, os.path.normpath(val.strip()))
+        except OSError:
+            pass
+
+    libraries: List[str] = []
+    for root in steam_roots:
+        vdf = os.path.join(root, "steamapps", "libraryfolders.vdf")
+        if os.path.isfile(vdf):
+            libraries.append(root)
+            try:
+                with open(vdf, "r", encoding="utf-8", errors="replace") as f:
+                    for match in _STEAM_PATH_RE.finditer(f.read(1_000_000)):
+                        libraries.append(match.group(1).replace("\\\\", "\\"))
+            except OSError:
+                pass
+            break
+    seen_libs: Set[str] = set()
+    for lib in libraries:
+        common = os.path.join(lib, "steamapps", "common")
+        key = os.path.normcase(os.path.normpath(common))
+        if key in seen_libs or not os.path.isdir(common):
+            continue
+        seen_libs.add(key)
+        try:
+            with os.scandir(common) as it:
+                names.extend(e.name for e in it if e.is_dir(follow_symlinks=False))
+        except OSError:
+            pass
+
+    manifests = os.path.join(programdata, "Epic", "EpicGamesLauncher", "Data", "Manifests")
+    if os.path.isdir(manifests):
+        import json
+
+        try:
+            with os.scandir(manifests) as it:
+                for entry in it:
+                    if not entry.name.lower().endswith(".item"):
+                        continue
+                    try:
+                        with open(entry.path, "r", encoding="utf-8", errors="replace") as f:
+                            data = json.load(f)
+                        for k in ("DisplayName", "AppName"):
+                            v = data.get(k) if isinstance(data, dict) else None
+                            if isinstance(v, str) and v.strip():
+                                names.append(v.strip())
+                        loc = data.get("InstallLocation") if isinstance(data, dict) else None
+                        if isinstance(loc, str) and loc.strip():
+                            names.append(os.path.basename(loc.strip().rstrip("\\/")))
+                    except (OSError, ValueError):
+                        continue
+        except OSError:
+            pass
+    return names
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -960,6 +1156,8 @@ class Scanner:
         self._seen_paths: Set[str] = set()
         self._protected_prefixes = _build_protected_prefixes()
         self._runtime_prefixes = _build_runtime_prefixes()
+        self._self_prefixes = _build_self_prefixes()
+        self._user_shell_roots: Set[str] = set()
 
     def start_scan(
         self,
@@ -1074,6 +1272,47 @@ class Scanner:
 
         return total, truncated
 
+    def _dir_activity(
+        self,
+        root: str,
+        max_depth: int = 4,
+        max_entries: int = 3000,
+        timeout_sec: float = 0.25,
+    ) -> Tuple[int, float, bool]:
+        """Retourne (taille, mtime le plus récent, contient des sauvegardes de jeu/profils)."""
+        total = 0
+        newest = 0.0
+        has_saves = False
+        seen_entries = 0
+        deadline = time.monotonic() + timeout_sec
+        stack: List[Tuple[str, int]] = [(root, 0)]
+        while stack and not self._cancel_event.is_set() and time.monotonic() <= deadline:
+            cur_dir, depth = stack.pop()
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        seen_entries += 1
+                        if seen_entries > max_entries:
+                            return total, newest, has_saves
+                        st, is_reparse, is_cloud = self._entry_flags(entry)
+                        if st is None or is_reparse:
+                            continue
+                        lname = entry.name.lower()
+                        if stat.S_ISDIR(st.st_mode):
+                            if lname in _SAVE_HINT_NAMES:
+                                has_saves = True
+                            if depth < max_depth:
+                                stack.append((entry.path, depth + 1))
+                        elif stat.S_ISREG(st.st_mode):
+                            newest = max(newest, st.st_mtime)
+                            if lname.endswith(_SAVE_HINT_EXTS):
+                                has_saves = True
+                            if not is_cloud:
+                                total += st.st_size
+            except (PermissionError, OSError):
+                continue
+        return total, newest, has_saves
+
     def _add_detection(
         self,
         path: str,
@@ -1084,6 +1323,7 @@ class Scanner:
         extra: str = "",
         cfg: Optional[AppConfig] = None,
         override_size: Optional[int] = None,
+        user_tree: bool = False,
     ) -> bool:
         if cfg and not cfg.is_category_enabled(cat_id):
             return False
@@ -1117,6 +1357,13 @@ class Scanner:
             selected=meta.default_selected,
             extra=extra,
         )
+        if user_tree and item.selected and cat_id in _USER_TREE_REVIEW_CATEGORIES:
+            # Dans un dossier personnel, un « petit » déchet peut être un document : ne jamais
+            # le cocher d'office (ni le nettoyer en mode --auto-clean) si le conseiller hésite.
+            from pcmopping.core.ai_advisor import advise_file
+
+            if advise_file(item).verdict == "Important — Conserver":
+                item.selected = False
         self.results.append(item)
         self.total_size += size
         self.files_detected += 1
@@ -1141,6 +1388,21 @@ class Scanner:
         shell_folders = _resolve_user_shell_folders(userprofile, appdata)
         downloads_dir = os.path.normcase(os.path.normpath(shell_folders["Downloads"]))
         dup_candidates: Dict[int, List[Tuple[str, os.stat_result]]] = defaultdict(list)
+        # Racines personnelles : un .exe posé sur le Bureau ou dans Téléchargements n'en fait
+        # pas un « dossier d'application » (sinon toute la racine serait ignorée).
+        self._user_shell_roots = {
+            os.path.normcase(os.path.normpath(p))
+            for p in (
+                userprofile,
+                shell_folders["Desktop"],
+                shell_folders["Documents"],
+                shell_folders["Downloads"],
+                os.path.join(userprofile, "Desktop"),
+                os.path.join(userprofile, "Documents"),
+                os.path.join(userprofile, "Downloads"),
+            )
+            if p
+        }
 
         try:
             if mode in ("quick", "user_profile", "full"):
@@ -1625,11 +1887,16 @@ class Scanner:
             }
             if not tokens:
                 tokens = {t for t in re.split(r"[\s\-_.]+", lname) if len(t) >= 3}
-            if tokens & app_tokens:
+            if tokens & app_tokens or re.sub(r"[^a-z0-9]", "", lname) in app_tokens:
                 continue
             if shutil.which(lname) or any(shutil.which(t) for t in tokens if len(t) >= 4):
                 continue
-            est_size, _ = self._estimate_dir_size(entry.path, max_depth=4, max_entries=3000, timeout_sec=0.25)
+            # La date du dossier ne change que si ses enfants directs changent : une app active
+            # qui réécrit config\settings.json laisse le dossier racine « ancien ». On vérifie
+            # donc le fichier le plus récent du sous-arbre, et la présence de sauvegardes de jeu.
+            est_size, newest, has_saves = self._dir_activity(entry.path, max_depth=4, max_entries=3000, timeout_sec=0.25)
+            if newest > stale_cutoff or has_saves:
+                continue
             self._add_detection(
                 entry.path,
                 st,
@@ -1654,7 +1921,9 @@ class Scanner:
         if depth > max_depth or self._cancel_event.is_set():
             return
         norm = os.path.normcase(os.path.normpath(path))
-        if self._is_excluded(norm, excluded_prefixes):
+        if self._is_excluded(norm, excluded_prefixes) or self._matches_prefix(norm, self._self_prefixes):
+            return
+        if depth > 0 and os.path.basename(norm) == ".pcmoppingquarantine":
             return
         try:
             with os.scandir(path) as it:
@@ -1686,6 +1955,10 @@ class Scanner:
                         actual_cat = cat_id
                         reason = reason_prefix
                         if cat_id == "system_temp":
+                            # Fichier temporaire récent = probablement utilisé par un programme
+                            # ou un installateur en cours (règle CCleaner « plus de 24 h »).
+                            if time.time() - _file_age_reference(st) < _MIN_TEMP_AGE_SEC:
+                                continue
                             ext = os.path.splitext(lname)[1]
                             if ext in _LOG_EXTS:
                                 actual_cat = "log_files"
@@ -1770,6 +2043,8 @@ class Scanner:
         respect_runtime_prefixes: bool = True,
         in_env_dir: bool = False,
         norm_root: Optional[str] = None,
+        in_app_dir: bool = False,
+        in_project: bool = False,
     ) -> bool:
         if self._cancel_event.is_set():
             return False
@@ -1787,11 +2062,6 @@ class Scanner:
         if depth > max_depth:
             return False
 
-        current_in_env = in_env_dir or (depth > 0 and dir_name_lower in _ENV_DIR_NAMES)
-        in_runtime_zone = current_in_env or (respect_runtime_prefixes and self._is_runtime_prefix(norm))
-        in_dev_cache_dir = dir_name_lower in _DEV_CACHE_DIR_NAMES
-        in_downloads = norm == downloads_dir or norm.startswith(downloads_dir + "\\")
-
         try:
             with os.scandir(root) as it:
                 entries = list(it)
@@ -1802,6 +2072,27 @@ class Scanner:
         self.dirs_traversed += 1
         if not entries:
             return True
+
+        # ── Contexte du dossier ──
+        # Projet de développement (dépôt Git, pyproject, package.json…) : son contenu est
+        # versionné/attendu, un fichier vide ou « ancien » y est normal.
+        # Dossier d'application (contient des .exe/.dll, ex. jeu ou logiciel portable sur D:\) :
+        # fichiers vides, journaux et dossiers vides peuvent y être indispensables.
+        names_lower = [e.name.lower() for e in entries]
+        if not in_project:
+            in_project = any(
+                n in _PROJECT_MARKER_NAMES or n.endswith(_PROJECT_MARKER_EXTS) for n in names_lower
+            )
+        if not in_app_dir and norm not in self._user_shell_roots and not (norm.endswith(":\\") or len(norm) <= 3):
+            in_app_dir = any(n.endswith(_BINARY_EXTS) for n in names_lower)
+
+        current_in_env = in_env_dir or (depth > 0 and dir_name_lower in _ENV_DIR_NAMES)
+        in_runtime_zone = current_in_env or (respect_runtime_prefixes and self._is_runtime_prefix(norm))
+        in_dev_cache_dir = dir_name_lower in _DEV_CACHE_DIR_NAMES
+        in_downloads = norm == downloads_dir or norm.startswith(downloads_dir + "\\")
+        # Zone où seules les règles « structurelles » s'appliquent (caches dev, Thumbs.db, verrous)
+        managed_zone = in_runtime_zone or in_app_dir or in_project
+        names_set: Optional[Set[str]] = None
 
         child_count = len(entries)
         empty_child_count = 0
@@ -1836,14 +2127,18 @@ class Scanner:
                     respect_runtime_prefixes=respect_runtime_prefixes,
                     in_env_dir=current_in_env,
                     norm_root=sub_norm,
+                    in_app_dir=in_app_dir,
+                    in_project=in_project,
                 )
                 if sub_is_empty:
                     empty_child_count += 1
                     sub_base = os.path.basename(sub_norm)
                     if (
                         cfg.detect_empty_dirs
-                        and not in_runtime_zone
+                        and not managed_zone
                         and sub_base not in _PROTECTED_USER_SHELL_NAMES
+                        and sub_norm not in self._user_shell_roots
+                        and (now - _file_age_reference(st)) >= _MIN_ACTIVE_AGE_SEC
                         and not self._is_protected(sub_norm)
                         and not self._is_excluded(sub_norm, excluded_prefixes)
                     ):
@@ -1854,6 +2149,7 @@ class Scanner:
                             "Dossier complètement vide",
                             is_dir=True,
                             cfg=cfg,
+                            user_tree=True,
                         )
                 continue
 
@@ -1877,12 +2173,18 @@ class Scanner:
                 continue
 
             ext = os.path.splitext(lname)[1]
-            if ext in _PROTECTED_SENSITIVE_EXTS or ".kdbx" in lname:
+            if (
+                ext in _PROTECTED_SENSITIVE_EXTS
+                or lname in _PROTECTED_SENSITIVE_NAMES
+                or lname.startswith(".env.")
+                or ".kdbx" in lname
+            ):
                 continue
 
             size = st.st_size
             mtime = st.st_mtime
             atime = getattr(st, "st_atime", mtime)
+            age = now - _file_age_reference(st)
 
             if in_dev_cache_dir:
                 self._add_detection(fpath, st, "package_cache", f"Artefact cache dev ({dir_name_lower})", cfg=cfg)
@@ -1901,41 +2203,90 @@ class Scanner:
                     )
                 continue
 
-            if ext in _INCOMPLETE_EXTS or (lname.startswith("~$") and (now - mtime) > 86400) or (lname.startswith(".~lock.") and lname.endswith("#") and (now - mtime) > 86400):
-                reason = (
-                    "Fichier verrou document abandonné (~$/lock)"
-                    if (lname.startswith("~$") or lname.startswith(".~lock."))
-                    else f"Téléchargement incomplet ({ext})"
-                )
-                self._add_detection(fpath, st, "ghost_incomplete", reason, cfg=cfg)
-                continue
-
-            if ext in _TEMP_EXTS or (lname.startswith("~") and ext in (".tmp", ".wbk")):
-                self._add_detection(fpath, st, "system_temp", f"Fichier temporaire ({ext})", cfg=cfg)
-                continue
-
             if lname in _META_JUNK_EXACT:
                 self._add_detection(fpath, st, "thumbnails", f"Métadonnée système ({entry.name})", cfg=cfg)
                 continue
 
-            if ext in _DUMP_EXTS and not in_runtime_zone:
-                self._add_detection(fpath, st, "crash_dumps", f"Rapport/dump de crash ({ext})", cfg=cfg)
+            # Verrous Office (~$doc.docx, 162 o) et LibreOffice (.~lock.doc#) abandonnés
+            if (
+                (lname.startswith("~$") or (lname.startswith(".~lock.") and lname.endswith("#")))
+                and size <= _MAX_OFFICE_LOCK_SIZE
+                and age > _MIN_ACTIVE_AGE_SEC
+                and not in_runtime_zone
+            ):
+                self._add_detection(fpath, st, "ghost_incomplete", "Fichier verrou document abandonné (~$/lock)", cfg=cfg)
                 continue
 
-            if ext in _LOG_EXTS and not in_runtime_zone:
-                self._add_detection(fpath, st, "log_files", f"Fichier journal ({ext})", cfg=cfg)
+            # Téléchargements incomplets : seulement hors dossiers d'apps/projets, et après 7 jours
+            # (un torrent ou un téléchargement navigateur en pause peut être repris).
+            if ext in _INCOMPLETE_EXTS:
+                if not managed_zone and age > _MIN_INCOMPLETE_AGE_SEC:
+                    self._add_detection(
+                        fpath,
+                        st,
+                        "ghost_incomplete",
+                        f"Téléchargement incomplet abandonné ({ext}, {format_age_days(_file_age_reference(st), now)})",
+                        cfg=cfg,
+                    )
+                continue
+
+            if ext in _TEMP_EXTS or (lname.startswith("~") and ext in (".tmp", ".wbk")):
+                min_age = _MIN_RUNTIME_TEMP_AGE_SEC if in_runtime_zone else _MIN_TEMP_AGE_SEC
+                if not (in_app_dir or in_project) and age > min_age:
+                    self._add_detection(fpath, st, "system_temp", f"Fichier temporaire ({ext})", cfg=cfg, user_tree=True)
+                continue
+
+            if ext in _DUMP_EXTS:
+                if not managed_zone and age > _MIN_ACTIVE_AGE_SEC:
+                    self._add_detection(fpath, st, "crash_dumps", f"Rapport/dump de crash ({ext})", cfg=cfg, user_tree=True)
+                continue
+
+            if ext in _LOG_EXTS:
+                if not managed_zone and age > _MIN_ACTIVE_AGE_SEC:
+                    self._add_detection(fpath, st, "log_files", f"Fichier journal ({ext})", cfg=cfg, user_tree=True)
                 continue
 
             if in_runtime_zone or not allow_deep_user_rules:
                 continue
 
-            if size == 0 and lname not in _EMPTY_SAFE_NAMES and not lname.startswith("."):
-                self._add_detection(fpath, st, "empty_files", "Fichier fantôme vide (0 octet)", cfg=cfg)
+            if in_app_dir or in_project:
+                # Seuls les gros fichiers (catégorie « à vérifier », jamais cochée) restent signalés
+                if size >= large_threshold and not in_app_dir:
+                    self._add_detection(
+                        fpath,
+                        st,
+                        "large_files",
+                        f"Gros fichier de projet ({human_size(size)}, modifié il y a {format_age_days(mtime, now)})",
+                        cfg=cfg,
+                    )
+                continue
+
+            if size == 0:
+                if (
+                    lname not in _EMPTY_SAFE_NAMES
+                    and ext not in _EMPTY_SAFE_EXTS
+                    and not lname.startswith(".")
+                    and age > _MIN_ACTIVE_AGE_SEC
+                ):
+                    self._add_detection(fpath, st, "empty_files", "Fichier fantôme vide (0 octet)", cfg=cfg, user_tree=True)
                 continue
 
             if ext in _BACKUP_EXTS:
-                self._add_detection(fpath, st, "backup_files", f"Sauvegarde résiduelle ({ext})", cfg=cfg)
-                continue
+                # Une sauvegarde n'est « résiduelle » que si l'original existe à côté
+                # (rapport.docx.bak + rapport.docx). Seule, c'est peut-être la dernière copie.
+                if names_set is None:
+                    names_set = set(names_lower)
+                original = self._backup_original_name(lname, ext, names_set)
+                if original:
+                    self._add_detection(
+                        fpath,
+                        st,
+                        "backup_files",
+                        f"Sauvegarde résiduelle ({ext}) — original présent : {original}",
+                        cfg=cfg,
+                        user_tree=True,
+                    )
+                    continue
 
             if in_downloads and ext in _INSTALLER_EXTS and mtime < installer_cutoff:
                 self._add_detection(
@@ -1971,6 +2322,25 @@ class Scanner:
                 )
 
         return empty_child_count == child_count and child_count > 0
+
+    @staticmethod
+    def _backup_original_name(lname: str, ext: str, names_set: Set[str]) -> Optional[str]:
+        """Retourne le nom du fichier original d'une sauvegarde s'il est présent dans le dossier."""
+        stem = lname[: -len(ext)] if ext else lname
+        if not stem:
+            return None
+        # rapport.docx.bak -> rapport.docx ; config.ini.old -> config.ini
+        if stem in names_set and stem != lname:
+            return stem
+        # rapport.bak -> rapport.docx (même nom de base, autre extension non sauvegarde)
+        if "." not in stem:
+            for name in names_set:
+                if name == lname or not name.startswith(stem + "."):
+                    continue
+                other_ext = name[len(stem):]
+                if other_ext.count(".") == 1 and other_ext not in _BACKUP_EXTS:
+                    return name
+        return None
 
     # ── Détection de doublons exacts ─────────────────────────
 

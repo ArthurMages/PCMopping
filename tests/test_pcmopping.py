@@ -9,6 +9,7 @@ Suite de tests automatisés pour PCMopping :
   - Thème monochrome Sombre / Clair & Interface graphique (9 pages + 6 onglets Outils)
 """
 
+import gc
 import json
 import os
 import struct
@@ -63,6 +64,61 @@ from pcmopping.core.system_tools import (
     shred_path,
     wipe_free_space,
 )
+
+
+def _collect_tk_garbage_on_main_thread(timeout: float = 30.0) -> None:
+    """Attend la fin des threads d'arrière-plan de l'UI puis libère les widgets Tk ici.
+
+    Tkinter interdit de détruire une variable Tk hors du thread principal : si un thread de
+    travail se termine après le test, le ramasse-miettes pourrait s'exécuter dans ce thread.
+    """
+    import threading
+
+    deadline = time.monotonic() + timeout
+    for thread in threading.enumerate():
+        if thread is not threading.main_thread() and thread.daemon:
+            thread.join(max(0.0, deadline - time.monotonic()))
+    gc.collect()
+
+
+def _age_file(path: str, days: float = 30) -> str:
+    """Vieillit un fichier (dates de modification ET de création).
+
+    Le scanner ignore volontairement les fichiers récents ; sous Windows il tient aussi
+    compte de la date de création, qu'os.utime ne modifie pas.
+    """
+    ts = time.time() - days * 86400
+    os.utime(path, (ts, ts))
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        kernel32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        kernel32.SetFileTime.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.CreateFileW(
+            path,
+            0x100,  # FILE_WRITE_ATTRIBUTES
+            0x7,  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+            None,
+            3,  # OPEN_EXISTING
+            0x02000000,  # FILE_FLAG_BACKUP_SEMANTICS (dossiers)
+            None,
+        )
+        if handle in (None, wintypes.HANDLE(-1).value):
+            raise OSError(ctypes.get_last_error(), "CreateFileW", path)
+        try:
+            filetime = ctypes.c_ulonglong(int((ts + 11644473600) * 10_000_000))
+            if not kernel32.SetFileTime(handle, ctypes.byref(filetime), None, None):
+                raise OSError(ctypes.get_last_error(), "SetFileTime", path)
+        finally:
+            kernel32.CloseHandle(handle)
+    return path
 
 
 def _make_minimal_lnk(target_path: str) -> bytes:
@@ -151,6 +207,132 @@ class TestPCMopping(unittest.TestCase):
         self.assertEqual(advise_file(stale_cache, now=now).verdict, "Probablement inutile")
         self.assertTrue(all(0 <= advise_file(item, now=now).confidence <= 100 for item in (ghost, document, large_file, stale_cache)))
 
+    def _scan_custom(self, root: str, **cfg_kwargs):
+        cfg = AppConfig(**{"large_file_mb": 500, "detect_duplicates": True, "detect_empty_dirs": True, **cfg_kwargs})
+        cfg.save = lambda: None
+        scanner = Scanner()
+        scanner.start_scan(mode="custom", custom_paths=[root], config=cfg)
+        scanner._thread.join(timeout=20)
+        return scanner, {os.path.normcase(it.path): it for it in scanner.results}
+
+    def test_recent_temp_and_paused_downloads_are_never_flagged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fresh_tmp = os.path.join(tmp, "installer_extract.tmp")
+            paused = os.path.join(tmp, "film.part")
+            fresh_empty = os.path.join(tmp, "en_cours.txt")
+            old_tmp = os.path.join(tmp, "vieux.tmp")
+            for path, data in ((fresh_tmp, b"x"), (paused, b"y"), (fresh_empty, b""), (old_tmp, b"z")):
+                with open(path, "wb") as f:
+                    f.write(data)
+            _age_file(paused, days=3)  # en pause depuis 3 jours : peut encore être repris
+            _age_file(old_tmp)
+            _, found = self._scan_custom(tmp)
+            for keep in (fresh_tmp, paused, fresh_empty):
+                self.assertNotIn(os.path.normcase(keep), found, keep)
+            self.assertEqual(found[os.path.normcase(old_tmp)].category_id, "system_temp")
+
+    def test_important_files_are_never_flagged_as_junk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game = os.path.join(tmp, "My Games", "RPG")
+            os.makedirs(game)
+            paths = {
+                "save": os.path.join(game, "slot1.sav"),
+                "save2": os.path.join(game, "auto.save"),
+                "lone_bak": os.path.join(tmp, "comptabilite.bak"),
+                "key": os.path.join(tmp, "server.key"),
+                "wallet": os.path.join(tmp, "wallet.dat"),
+                "env": os.path.join(tmp, ".env.local"),
+                "marker": os.path.join(tmp, "app.lock"),
+                "big_office_lock": os.path.join(tmp, "~$notes.txt"),
+            }
+            for name, path in paths.items():
+                with open(path, "wb") as f:
+                    f.write(b"" if name == "marker" else (b"D" * 9000 if name == "big_office_lock" else b"data"))
+                _age_file(path, days=400)
+            scanner, found = self._scan_custom(tmp, unused_days=10_000)
+            for name, path in paths.items():
+                self.assertNotIn(os.path.normcase(path), found, name)
+
+    def test_backup_only_flagged_when_original_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = os.path.join(tmp, "rapport.docx")
+            residual = os.path.join(tmp, "rapport.docx.bak")
+            lone = os.path.join(tmp, "base.bak")
+            for path in (original, residual, lone):
+                with open(path, "wb") as f:
+                    f.write(b"contenu")
+            _, found = self._scan_custom(tmp)
+            self.assertEqual(found[os.path.normcase(residual)].category_id, "backup_files")
+            self.assertNotIn(os.path.normcase(lone), found)
+
+    def test_projects_and_app_folders_are_left_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.join(tmp, "mon_projet")
+            os.makedirs(os.path.join(repo, ".git"))
+            os.makedirs(os.path.join(repo, "uploads"))
+            os.makedirs(os.path.join(repo, "__pycache__"))
+            with open(os.path.join(repo, "pyproject.toml"), "w", encoding="utf-8") as f:
+                f.write("[project]\n")
+            empty_src = os.path.join(repo, "placeholder.txt")
+            fixture = os.path.join(repo, "fixture.log")
+            pyc = os.path.join(repo, "__pycache__", "mod.cpython-312.pyc")
+            app = os.path.join(tmp, "AppPortable")
+            os.makedirs(app)
+            app_files = [os.path.join(app, n) for n in ("tool.exe", "settings.ini", "run.log")]
+            for path, data in [(empty_src, b""), (fixture, b"log"), (pyc, b"pyc")] + [(p, b"" if p.endswith(".ini") else b"MZ") for p in app_files]:
+                with open(path, "wb") as f:
+                    f.write(data)
+                _age_file(path)
+            _age_file(os.path.join(repo, "uploads"))
+            _, found = self._scan_custom(tmp)
+            for keep in [empty_src, fixture, os.path.join(repo, "uploads")] + app_files:
+                self.assertNotIn(os.path.normcase(keep), found, keep)
+            self.assertEqual(found[os.path.normcase(pyc)].category_id, "package_cache")
+
+    def test_personal_folder_items_are_not_preselected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            docs = os.path.join(tmp, "Documents")
+            os.makedirs(docs)
+            note = os.path.join(docs, "brouillon.txt")
+            open(note, "wb").close()
+            _age_file(note)
+            _, found = self._scan_custom(docs)
+            self.assertEqual(found[os.path.normcase(note)].category_id, "empty_files")
+            self.assertFalse(found[os.path.normcase(note)].selected)
+
+    def test_duplicate_is_kept_when_it_would_be_the_last_copy(self):
+        from pcmopping.core.cleanup import CleanupError, protect_last_copies
+
+        with tempfile.TemporaryDirectory() as tmp:
+            orig = os.path.join(tmp, "a.bin")
+            copy = os.path.join(tmp, "b.bin")
+            for path in (orig, copy):
+                with open(path, "wb") as f:
+                    f.write(b"Q" * 4096)
+            dup = self._make_detected_file(copy, "duplicate_files", risk="medium", selected=True)
+            dup.extra = orig
+            other = self._make_detected_file(orig, "unused_files", risk="medium", selected=True)
+            kept, skipped = protect_last_copies([dup, other])
+            self.assertEqual([it.path for it in kept], [orig])
+            self.assertEqual(len(skipped), 1)
+            self.assertEqual(protect_last_copies([dup])[0], [dup])
+
+            os.remove(orig)
+            with self.assertRaises(CleanupError):
+                clean_detected_item(dup, "permanent", ManagedPolicy(), retention_days=30)
+            self.assertTrue(os.path.exists(copy))
+
+    def test_not_ready_drive_shortcut_is_not_broken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lnk = os.path.join(tmp, "nas.lnk")
+            target = os.path.join(tmp, "cible.exe")
+            with open(lnk, "wb") as f:
+                f.write(_make_minimal_lnk(target))
+            not_ready = OSError(21, "device not ready")
+            not_ready.winerror = 21
+            with patch("pcmopping.core.lnk_parser.os.stat", side_effect=not_ready):
+                self.assertFalse(is_broken_shortcut(lnk)[0])
+
     def test_human_size(self):
         self.assertEqual(human_size(0), "0 o")
         self.assertEqual(human_size(512), "512 o")
@@ -199,11 +381,14 @@ class TestPCMopping(unittest.TestCase):
 
             p_empty = os.path.join(tmp, "ghost_empty.txt")
             open(p_empty, "wb").close()
+            for junk in (p_tmp, p_cr, p_empty):
+                _age_file(junk)
             p_init = os.path.join(tmp, "__init__.py")
             open(p_init, "wb").close()
 
             p_edir = os.path.join(tmp, "dossier_vide")
             os.makedirs(p_edir)
+            _age_file(p_edir)
 
             p_lnk = os.path.join(tmp, "dead.lnk")
             with open(p_lnk, "wb") as f:
@@ -484,6 +669,7 @@ class TestPCMopping(unittest.TestCase):
                 f.write(b"tmp_payload")
             with open(f_med, "wb") as f:
                 f.write(b"bak_payload")
+            _age_file(f_low)
 
             cfg = AppConfig(use_trash=False, detect_empty_dirs=False, detect_duplicates=False)
             cfg.save = lambda: None  # Ne pas écrire la config utilisateur pendant le test
@@ -500,7 +686,16 @@ class TestPCMopping(unittest.TestCase):
 
         self.assertTrue(os.path.isfile(resource_path(os.path.join("assets", "icon.ico"))))
 
+        # Après le test (variables locales libérées), attendre les chargements d'arrière-plan
+        # puis collecter les widgets Tk sur le thread principal, jamais depuis un autre thread.
+        self.addCleanup(_collect_tk_garbage_on_main_thread)
         orig_theme = get_theme_mode()
+        # Ce test vérifie la navigation : les énumérations système lentes (schtasks peut prendre
+        # plus d'une minute sur un runner CI) sont couvertes par test_registry_helpers_and_system_tools.
+        for target in ("get_scheduled_tasks_list", "get_installed_programs", "get_browser_extensions"):
+            fast = patch(f"pcmopping.ui.tools_pages.{target}", return_value=[])
+            fast.start()
+            self.addCleanup(fast.stop)
         with tempfile.TemporaryDirectory() as tmp:
             patcher = patch.dict(os.environ, {"LOCALAPPDATA": tmp, "APPDATA": tmp})
             patcher.start()
@@ -511,6 +706,7 @@ class TestPCMopping(unittest.TestCase):
                 f.write(b"12345")
             with open(f_keep, "wb") as f:
                 f.write(b"67890")
+            _age_file(f_del)
 
             cfg = AppConfig(detect_empty_dirs=False, detect_duplicates=False)
             scanner = Scanner()
@@ -739,6 +935,8 @@ class TestPCMopping(unittest.TestCase):
         from pcmopping.ui.setup_wizard import SetupWizardApp, UninstallWizardApp
         from pcmopping.ui.theme import COLORS, get_theme_mode, set_theme_mode
 
+        self.addCleanup(_collect_tk_garbage_on_main_thread)
+
         orig_theme = get_theme_mode()
         with tempfile.TemporaryDirectory() as tmp:
             custom_target = os.path.join(tmp, "Apps", "PCMopping")
@@ -858,6 +1056,7 @@ class TestPCMopping(unittest.TestCase):
             cli_junk = os.path.join(scan_box, "stale.tmp")
             with open(cli_junk, "wb") as f:
                 f.write(b"stale-tmp-data")
+            _age_file(cli_junk)
 
             proc = subprocess.run(
                 [

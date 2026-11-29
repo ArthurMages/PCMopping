@@ -38,7 +38,7 @@ def _run_auto_clean(
 ) -> int:
     """Mode silencieux pour le Planificateur de tâches Windows (nettoie uniquement les items sans risque)."""
     from pcmopping.core.audit import AuditRecordAfterOperationError
-    from pcmopping.core.cleanup import clean_detected_item
+    from pcmopping.core.cleanup import clean_detected_item, protect_last_copies
     from pcmopping.core.config import DEFAULT_ENABLED_CATEGORIES, AppConfig
     from pcmopping.core.enterprise_policy import PolicyConfigurationError, load_managed_policy
     from pcmopping.core.scanner import Scanner, human_size
@@ -59,7 +59,9 @@ def _run_auto_clean(
     if sc._thread:
         sc._thread.join()
 
-    safe_items = [it for it in sc.results if it.risk == "low" and it.selected and not it.is_dir]
+    safe_items, _kept = protect_last_copies(
+        [it for it in sc.results if it.risk == "low" and it.selected and not it.is_dir]
+    )
     deleted = 0
     freed = 0
     errors = 0
