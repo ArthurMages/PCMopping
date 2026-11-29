@@ -88,7 +88,7 @@ Pensée pour le grand public comme pour les utilisateurs avancés, l'application
 - **4 modes d'analyse** :
   - **Bilan Rapide** : fichiers temporaires, caches navigateurs (**Edge, Chrome, Brave, Opera, Vivaldi, Firefox** — tous profils détectés), caches d'applications (**Discord, VS Code, Slack, Teams, Spotify, Steam, Epic, GPU**), caches Store/Xbox/UWP, journaux (`.log`, `.etl`), crash dumps (`.dmp`, `.mdmp`, WER), caches paquets & dev (`pip`, `uv`, `npm`, `NuGet`, `Composer`, `__pycache__`, `.pytest_cache`), Delivery Optimization, Prefetch orphelins et raccourcis fantômes.
   - **Profil Utilisateur Complet** : inspection approfondie du profil Windows (Bureau, Documents, Téléchargements avec prise en charge OneDrive KFM et dossiers Windows localisés).
-  - **Poste Complet** : revue des lecteurs locaux fixes (`C:\`, `D:\`, …) avec exclusion des répertoires critiques système.
+  - **Poste Complet** : revue des lecteurs locaux (`C:\`, `D:\`, …) avec exclusion des répertoires critiques système ; les lecteurs réseau et CD-ROM ne sont jamais parcourus.
   - **Dossier Personnalisé** : analyse ciblée de n'importe quel répertoire ou lecteur choisi.
 - **Détection des fichiers fantômes, inutilisés et volumineux** :
   - Parseur binaire **MS-SHLLINK (`.lnk`)** pur Python pour repérer les raccourcis cassés sans lancer PowerShell ni COM.
@@ -96,6 +96,14 @@ Pensée pour le grand public comme pour les utilisateurs avancés, l'application
   - Prefetch orphelins et détection heuristique des résidus potentiels dans `AppData` (`app_remnants`).
   - Fichiers inutilisés depuis *N* jours, anciens installateurs et **doublons exacts** (taille + pré-signature + **SHA-256** complet, en ignorant les placeholders cloud OneDrive sans déclencher leur téléchargement).
   - Les catégories sensibles (`browser_history`, `browser_cookies`, `browser_sessions`, `unused_files`, `large_files`, `duplicate_files`, `backup_files`, `windows_old`, `app_remnants`…) restent **désélectionnées par défaut**.
+- **Garde-fous anti-faux positifs** :
+  - Fichiers temporaires, journaux et dumps de moins de **24 h** ignorés (date de création comprise, pour ne pas casser un installateur en cours) ; téléchargements incomplets proposés seulement après **7 jours** (torrents ou téléchargements en pause).
+  - **Projets de développement** (`.git`, `pyproject.toml`, `package.json`, `.sln`…) et **dossiers d'applications** (présence de `.exe`/`.dll`, jeux sur `D:\`, logiciels portables) : ni fichiers vides, ni dossiers vides, ni journaux, ni « inutilisés » n'y sont proposés.
+  - Sauvegardes `.bak`/`.old`/`.orig` proposées **uniquement si l'original existe à côté** ; `.sav`/`.save` (sauvegardes de jeux, données SPSS) ne sont jamais ciblés.
+  - Clés et secrets (`.key`, `.pem`, `.kdbx`, `.ovpn`, `wallet.dat`, `.env*`, `id_rsa`…) et fichiers marqueurs vides (`.lock`, `.pid`, `portable.ini`…) jamais proposés.
+  - **Doublons** : un doublon n'est supprimé que si son original reste présent et identique ; s'il est lui-même sélectionné, la dernière copie est conservée.
+  - Résidus `AppData` écartés dès qu'un fichier du dossier a été modifié depuis 60 jours ou qu'il contient des sauvegardes de jeu ; bibliothèques Steam secondaires et jeux Epic reconnus comme installés.
+  - Raccourcis vers un disque verrouillé (BitLocker), en veille, réseau ou amovible jamais considérés comme fantômes.
 - **Explorateur interactif (`ttk.Treeview` paginé)** :
   - Recherche temps réel, filtres par catégorie, niveau de risque ou taille minimale, tri par colonne, cases à cocher individuelles, menu contextuel (`Ouvrir dans l'Explorateur`, `Copier le chemin`, `Ajouter aux exclusions`, `Supprimer`) et export **CSV** (neutralisé contre l'injection de formules) / **JSON**.
   - Modes de nettoyage au choix : **Corbeille Windows** (sélectionnée par défaut lorsque disponible), **Quarantaine PCMopping** (restaurable, rétention de 90 jours par défaut), suppression définitive standard ou broyage (1 ou 3 passes).
@@ -103,7 +111,8 @@ Pensée pour le grand public comme pour les utilisateurs avancés, l'application
 ### 2. Conseiller local hors ligne
 - Calcule instantanément et sans accès réseau une recommandation explicable à partir des métadonnées locales (catégorie, niveau de risque, extension, chemin, ancienneté).
 - Affiche l'un des quatre verdicts : `À supprimer (sûr)`, `Probablement inutile`, `À vérifier` ou `Important — Conserver`, avec un indice heuristique sur 100 et une justification détaillée.
-- Protège explicitement les fichiers sensibles et d'environnement (`.env`, clés privées, bases, documents, médias, archives, code source) sans jamais modifier automatiquement votre sélection.
+- Protège explicitement les fichiers sensibles et d'environnement (`.env`, clés privées, bases, documents, médias, archives, code source).
+- Dans vos dossiers personnels, un fichier vide, temporaire, journal ou sauvegarde jugé `Important — Conserver` n'est **pas coché par défaut** (ni traité par `--auto-clean`) ; le bouton **Sans risque** applique la même règle.
 
 ### 3. Quarantaine, Historique & Journal d'audit local
 - **Quarantaine** : déplacement sur le **même volume** sans recopie inutile ; la restauration remet le fichier à son chemin d'origine en refusant d'écraser un fichier créé entre-temps. Purge automatique des éléments expirés au démarrage (1 à 365 jours, 90 jours par défaut).

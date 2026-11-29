@@ -40,7 +40,7 @@ Indiquez si possible :
 ## Vérification d'intégrité & Windows SmartScreen
 
 - Les binaires officiels sont compilés automatiquement par GitHub Actions (`.github/workflows/release.yml`) sur des runners Windows propres.
-- À compter des prochaines publications CI (`> 1.1.4`), un fichier `SHA256SUMS.txt` accompagne l'installateur dans les assets de chaque release afin de contrôler localement l'empreinte via PowerShell :
+- À compter des prochaines publications CI (à partir de la 1.1.5), un fichier `SHA256SUMS.txt` accompagne l'installateur dans les assets de chaque release afin de contrôler localement l'empreinte via PowerShell :
 
 ```powershell
 Get-FileHash .\PCMopping-Setup-<version>.exe -Algorithm SHA256
