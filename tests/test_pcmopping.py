@@ -471,7 +471,7 @@ class TestPCMopping(unittest.TestCase):
             self.assertGreaterEqual(written, 0)
             self.assertIsInstance(msg, str)
 
-        self.assertEqual(pcmopping.__version__, "1.1.4")
+        self.assertEqual(pcmopping.__version__, "1.1.5")
         self.assertEqual(pcmopping.__app_name__, "PCMopping")
         root_main = _resolve_root_entrypoint()
         self.assertIsNotNone(root_main)

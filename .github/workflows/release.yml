@@ -66,6 +66,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout changelog
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - name: Download installer artifact
         uses: actions/download-artifact@v8
         with:
@@ -86,4 +92,16 @@ jobs:
           if ($checksums) {
             $assets += $checksums.FullName
           }
-          gh release create "$env:GITHUB_REF_NAME" $assets --title "PCMopping $env:GITHUB_REF_NAME" --generate-notes
+          # Notes de version = section correspondante du CHANGELOG (repli : notes générées)
+          $version = $env:GITHUB_REF_NAME.TrimStart("v")
+          $changelog = Get-Content CHANGELOG.md -Raw -Encoding utf8
+          $pattern = "(?ms)^## \[" + [regex]::Escape($version) + "\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\z)"
+          $match = [regex]::Match($changelog, $pattern)
+          if ($match.Success) {
+            $body = $match.Groups[1].Value.Trim().TrimEnd("-").Trim()
+            $body += "`n`n---`n`nVérifiez l'intégrité de l'installateur avec ``Get-FileHash .\PCMopping-Setup-$version.exe -Algorithm SHA256`` et comparez avec ``SHA256SUMS.txt``."
+            Set-Content -Path release-notes.md -Value $body -Encoding utf8
+            gh release create "$env:GITHUB_REF_NAME" $assets --title "PCMopping $env:GITHUB_REF_NAME" --notes-file release-notes.md
+          } else {
+            gh release create "$env:GITHUB_REF_NAME" $assets --title "PCMopping $env:GITHUB_REF_NAME" --generate-notes
+          }
