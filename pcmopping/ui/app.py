@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import platform
+import queue
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ from pcmopping.core.audit import (
     audited_operation,
     prune_audit_logs,
 )
-from pcmopping.core.cleanup import clean_detected_item
+from pcmopping.core.cleanup import clean_detected_item, protect_last_copies
 from pcmopping.core.config import DEFAULT_ENABLED_CATEGORIES, AppConfig
 from pcmopping.core.enterprise_policy import ManagedPolicy, PolicyConfigurationError, load_managed_policy
 from pcmopping.core.quarantine import QuarantineError, expire_quarantined_items
@@ -94,6 +95,26 @@ def sanitize_csv_cell(value: Any) -> Any:
     return value
 
 
+def _background_runner(results: "queue.SimpleQueue", job_id: int, work) -> None:
+    try:
+        result = work()
+    except Exception as exc:  # le callback décide quoi afficher
+        result = exc
+    work = None  # ne garder aucune référence à l'appelant dans ce thread
+    results.put((job_id, result))
+
+
+def _init_com_for_thread() -> None:
+    """Initialise COM (STA) pour un thread de travail qui appelle des API Shell (Corbeille)."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.ole32.CoInitializeEx(None, 2)
+        except Exception:
+            pass
+
+
 def resource_path(rel_path: str) -> str:
     base = getattr(
         sys,
@@ -152,20 +173,19 @@ class PCMoppingApp(ctk.CTk):
             self.policy_error = str(exc)
         self.config_data.set_managed_policy(self.managed_policy)
         self.audit_maintenance_error: str | None = None
-        try:
-            prune_audit_logs(self.managed_policy.audit_retention_days or self.config_data.audit_retention_days)
-        except AuditLogError as exc:
-            self.audit_maintenance_error = str(exc)
-        retention_days = self.managed_policy.quarantine_retention_days or self.config_data.quarantine_retention_days
         self.quarantine_expired_count = 0
         self.quarantine_maintenance_errors: List[str] = []
-        try:
-            self.quarantine_expired_count, self.quarantine_maintenance_errors = expire_quarantined_items(
-                retention_days,
-                policy=self.managed_policy,
-            )
-        except (AuditLogError, PolicyConfigurationError, QuarantineError, OSError, ValueError) as exc:
-            self.quarantine_maintenance_errors.append(str(exc))
+        self._bg_results: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._bg_callbacks: Dict[int, Any] = {}
+        self._bg_seq = 0
+        self._bg_pending = 0
+        self._bg_poll_scheduled = False
+        self._sidebar_job_running = False
+        self._sidebar_last_data: Optional[tuple] = None
+        self._sidebar_drive_rows: List[tuple] = []
+        # Rétention audit / quarantaine : lecture de centaines de manifestes possible, donc
+        # exécutée en arrière-plan pour que la fenêtre s'ouvre immédiatement.
+        self.run_in_background(self._startup_maintenance, self._on_startup_maintenance_done)
         self.scanner = Scanner()
         self.pending_scan_request: Optional[tuple] = None
         self.current_page_name: str = "home"
@@ -174,6 +194,67 @@ class PCMoppingApp(ctk.CTk):
         self._build_sidebar()
         self._build_content()
         self.show_page("home")
+
+    # ── Tâches d'arrière-plan (jamais de travail bloquant sur le thread Tk) ──
+
+    def run_in_background(self, work, on_done=None) -> None:
+        """Exécute work() dans un thread puis on_done(résultat) sur le thread de l'interface.
+
+        Le callback (souvent une méthode de page, donc lié à des widgets et variables Tk) reste
+        référencé uniquement côté thread principal : une page détruite ne doit jamais être
+        libérée depuis un thread de travail (« main thread is not in main loop »).
+        """
+        self._bg_seq += 1
+        job_id = self._bg_seq
+        self._bg_callbacks[job_id] = on_done
+        self._bg_pending += 1
+        threading.Thread(target=_background_runner, args=(self._bg_results, job_id, work), daemon=True).start()
+        self._schedule_bg_poll()
+
+    def _schedule_bg_poll(self) -> None:
+        if not self._bg_poll_scheduled:
+            self._bg_poll_scheduled = True
+            try:
+                self.after(40, self._poll_bg_results)
+            except Exception:
+                self._bg_poll_scheduled = False
+
+    def _poll_bg_results(self) -> None:
+        self._bg_poll_scheduled = False
+        while True:
+            try:
+                job_id, result = self._bg_results.get_nowait()
+            except queue.Empty:
+                break
+            self._bg_pending = max(0, self._bg_pending - 1)
+            callback = self._bg_callbacks.pop(job_id, None)
+            if callback is not None:
+                try:
+                    callback(result)
+                except Exception:
+                    pass
+        if self._bg_pending > 0:
+            self._schedule_bg_poll()
+
+    def _startup_maintenance(self) -> tuple:
+        audit_error = None
+        try:
+            prune_audit_logs(self.managed_policy.audit_retention_days or self.config_data.audit_retention_days)
+        except AuditLogError as exc:
+            audit_error = str(exc)
+        retention_days = self.managed_policy.quarantine_retention_days or self.config_data.quarantine_retention_days
+        expired, errors = 0, []
+        try:
+            expired, errors = expire_quarantined_items(retention_days, policy=self.managed_policy)
+        except (AuditLogError, PolicyConfigurationError, QuarantineError, OSError, ValueError) as exc:
+            errors = [str(exc)]
+        return audit_error, expired, list(errors)
+
+    def _on_startup_maintenance_done(self, result) -> None:
+        if isinstance(result, Exception):
+            self.quarantine_maintenance_errors.append(str(result))
+            return
+        self.audit_maintenance_error, self.quarantine_expired_count, self.quarantine_maintenance_errors = result
 
     def px(self, logical_px: int) -> int:
         """Convertit une largeur logique en pixels physiques pour ttk.Treeview."""
@@ -281,67 +362,95 @@ class PCMoppingApp(ctk.CTk):
 
         self.sidebar_bottom = ctk.CTkFrame(self.sidebar, fg_color="transparent")
         self.sidebar_bottom.pack(side="bottom", fill="x", padx=14, pady=(4, 16))
+        self._build_sidebar_status()
         self.refresh_sidebar_status()
 
     def _elevate(self):
         if relaunch_as_admin():
             self.destroy()
 
+    def _build_sidebar_status(self) -> None:
+        """Crée une seule fois les widgets du bas de la barre latérale (remplis ensuite à chaud)."""
+        rb_box = ctk.CTkFrame(self.sidebar_bottom, **card_kwargs(8))
+        rb_box.pack(fill="x", pady=(0, 10))
+        rb_inner = ctk.CTkFrame(rb_box, fg_color="transparent")
+        rb_inner.pack(fill="x", padx=10, pady=8)
+        self.rb_empty_btn = ctk.CTkButton(
+            rb_inner,
+            text="Vider",
+            width=48,
+            height=22,
+            font=FONTS["tiny"],
+            corner_radius=5,
+            **primary_btn_kwargs(),
+            command=self._empty_recycle_bin_action,
+        )
+        self.rb_label = ctk.CTkLabel(
+            rb_inner,
+            text="Corbeille : …",
+            font=FONTS["tiny"],
+            text_color=COLORS["text_secondary"],
+            anchor="w",
+        )
+        self.rb_label.pack(side="left", fill="x", expand=True)
+        self.drives_box = ctk.CTkFrame(self.sidebar_bottom, fg_color="transparent")
+        self.drives_box.pack(fill="x")
+        self._sidebar_drive_rows = []
+        if self._sidebar_last_data is not None:
+            self._apply_sidebar_data(self._sidebar_last_data)
+
+    @staticmethod
+    def _collect_sidebar_data() -> tuple:
+        _init_com_for_thread()
+        rb_size, rb_count = get_recycle_bin_info()
+        drives = []
+        if HAS_PSUTIL:
+            for drv in get_local_drives()[:3]:
+                try:
+                    disk = psutil.disk_usage(drv)
+                    drives.append((drv, disk.free, disk.percent))
+                except Exception:
+                    pass
+        return rb_size, rb_count, drives
+
+    def _apply_sidebar_data(self, data) -> None:
+        self._sidebar_job_running = False
+        if isinstance(data, Exception) or not hasattr(self, "rb_label") or not self.rb_label.winfo_exists():
+            return
+        self._sidebar_last_data = data
+        rb_size, rb_count, drives = data
+        self.rb_label.configure(text=f"Corbeille : {human_size(rb_size)} ({rb_count})")
+        if rb_count > 0 or rb_size > 0:
+            if not self.rb_empty_btn.winfo_manager():
+                self.rb_empty_btn.pack(side="right", padx=(4, 0), before=self.rb_label)
+        elif self.rb_empty_btn.winfo_manager():
+            self.rb_empty_btn.pack_forget()
+
+        if len(self._sidebar_drive_rows) != len(drives):
+            for w in self.drives_box.winfo_children():
+                w.destroy()
+            self._sidebar_drive_rows = []
+            for _ in drives:
+                lbl = ctk.CTkLabel(self.drives_box, text="", font=FONTS["tiny"], text_color=COLORS["text_muted"])
+                lbl.pack(anchor="w", pady=(3, 2))
+                bar = ctk.CTkProgressBar(self.drives_box, fg_color=COLORS["border"], height=4, corner_radius=2)
+                bar.pack(fill="x", pady=(0, 4))
+                self._sidebar_drive_rows.append((lbl, bar))
+        for (lbl, bar), (drv, free, pct) in zip(self._sidebar_drive_rows, drives):
+            lbl.configure(text=f"{drv}   {human_size(free)} libre ({100 - pct:.0f}%)")
+            bar.configure(progress_color=COLORS["primary"] if pct >= 85 else COLORS["text_secondary"])
+            bar.set(pct / 100.0)
+
     def refresh_sidebar_status(self):
         if "results" in self.nav_buttons:
             cnt = len(self.scanner.results)
             lbl = f"  Fichiers ({cnt:,})".replace(",", " ") if cnt else "  Fichiers détectés"
             self.nav_buttons["results"].configure(text=lbl)
-
-        for w in self.sidebar_bottom.winfo_children():
-            w.destroy()
-
-        rb_size, rb_count = get_recycle_bin_info()
-        rb_box = ctk.CTkFrame(self.sidebar_bottom, **card_kwargs(8))
-        rb_box.pack(fill="x", pady=(0, 10))
-        rb_inner = ctk.CTkFrame(rb_box, fg_color="transparent")
-        rb_inner.pack(fill="x", padx=10, pady=8)
-        if rb_count > 0 or rb_size > 0:
-            ctk.CTkButton(
-                rb_inner,
-                text="Vider",
-                width=48,
-                height=22,
-                font=FONTS["tiny"],
-                corner_radius=5,
-                **primary_btn_kwargs(),
-                command=self._empty_recycle_bin_action,
-            ).pack(side="right", padx=(4, 0))
-        ctk.CTkLabel(
-            rb_inner,
-            text=f"Corbeille : {human_size(rb_size)} ({rb_count})",
-            font=FONTS["tiny"],
-            text_color=COLORS["text_secondary"],
-            anchor="w",
-        ).pack(side="left", fill="x", expand=True)
-
-        if HAS_PSUTIL:
-            for drv in get_local_drives()[:3]:
-                try:
-                    disk = psutil.disk_usage(drv)
-                    pct = disk.percent
-                    ctk.CTkLabel(
-                        self.sidebar_bottom,
-                        text=f"{drv}   {human_size(disk.free)} libre ({100 - pct:.0f}%)",
-                        font=FONTS["tiny"],
-                        text_color=COLORS["text_muted"],
-                    ).pack(anchor="w", pady=(3, 2))
-                    bar = ctk.CTkProgressBar(
-                        self.sidebar_bottom,
-                        progress_color=COLORS["primary"] if pct >= 85 else COLORS["text_secondary"],
-                        fg_color=COLORS["border"],
-                        height=4,
-                        corner_radius=2,
-                    )
-                    bar.pack(fill="x", pady=(0, 4))
-                    bar.set(pct / 100.0)
-                except Exception:
-                    pass
+        # Corbeille + disques : SHQueryRecycleBin et disk_usage peuvent prendre plusieurs
+        # secondes (corbeille pleine, disque en veille) -> jamais sur le thread de l'interface.
+        if not self._sidebar_job_running:
+            self._sidebar_job_running = True
+            self.run_in_background(self._collect_sidebar_data, self._apply_sidebar_data)
 
     def _empty_recycle_bin_action(self):
         try:
@@ -430,13 +539,70 @@ class PCMoppingApp(ctk.CTk):
 
 class HomePage(ctk.CTkFrame):
 
+    _SPECS_CACHE: Optional[Dict[str, str]] = None
+
     def __init__(self, parent, app: PCMoppingApp):
         super().__init__(parent, fg_color="transparent")
         self.app = app
         self._mode_desc_labels: List[ctk.CTkLabel] = []
+        self._kpi_labels: Dict[str, tuple] = {}
+        self._last_grid_width = 0
+        self._resize_job: Optional[str] = None
         self._build()
+        self.app.run_in_background(self._collect_kpis, self._apply_kpis)
 
-    def _collect_specs(self) -> Dict[str, str]:
+    def destroy(self):
+        if self._resize_job is not None:
+            try:
+                self.after_cancel(self._resize_job)
+            except Exception:
+                pass
+            self._resize_job = None
+        super().destroy()
+
+    @classmethod
+    def _cached_specs(cls) -> Dict[str, str]:
+        # Le matériel ne change pas pendant la session : lecture unique du Registre
+        if cls._SPECS_CACHE is None:
+            cls._SPECS_CACHE = cls._collect_specs()
+        return cls._SPECS_CACHE
+
+    @staticmethod
+    def _collect_kpis() -> Dict[str, tuple]:
+        total_free = 0
+        ram_txt = "N/A"
+        cpu_txt = "N/A"
+        if HAS_PSUTIL:
+            for drv in get_local_drives():
+                try:
+                    total_free += psutil.disk_usage(drv).free
+                except Exception:
+                    pass
+            try:
+                vm = psutil.virtual_memory()
+                ram_txt = f"RAM {vm.percent:.0f}% ({human_size(vm.available)} libre)"
+                cpu_txt = f"{psutil.cpu_percent(interval=0.2):.0f} %"
+            except Exception:
+                pass
+        _init_com_for_thread()
+        rb_sz, rb_cnt = get_recycle_bin_info()
+        return {
+            "disks": (human_size(total_free) if total_free else "N/A", "Espace libre cumulé"),
+            "load": (f"CPU {cpu_txt}", ram_txt),
+            "bin": (human_size(rb_sz), f"{rb_cnt} élément(s)"),
+        }
+
+    def _apply_kpis(self, data) -> None:
+        if isinstance(data, Exception) or not self.winfo_exists():
+            return
+        for key, (val, sub) in data.items():
+            labels = self._kpi_labels.get(key)
+            if labels and labels[0].winfo_exists():
+                labels[0].configure(text=val)
+                labels[1].configure(text=sub)
+
+    @staticmethod
+    def _collect_specs() -> Dict[str, str]:
         fn = getattr(system_tools, "get_system_specs", None)
         if callable(fn):
             try:
@@ -500,7 +666,7 @@ class HomePage(ctk.CTkFrame):
             ).pack(anchor="w", pady=(0, 12))
 
         # Bandeau matériel / poste de travail (façon CCleaner header)
-        specs = self._collect_specs()
+        specs = self._cached_specs()
         spec_card = ctk.CTkFrame(scroll, **card_kwargs(10))
         spec_card.pack(fill="x", pady=(0, 14))
         sp_grid = ctk.CTkFrame(spec_card, fg_color="transparent")
@@ -526,32 +692,15 @@ class HomePage(ctk.CTkFrame):
         kpi.pack(fill="x", pady=(0, 18))
         kpi.columnconfigure((0, 1, 2, 3), weight=1, uniform="kpicol")
 
-        total_free = 0
-        ram_txt = "N/A"
-        cpu_txt = "N/A"
-        if HAS_PSUTIL:
-            for drv in get_local_drives():
-                try:
-                    total_free += psutil.disk_usage(drv).free
-                except Exception:
-                    pass
-            try:
-                vm = psutil.virtual_memory()
-                ram_txt = f"RAM {vm.percent:.0f}% ({human_size(vm.available)} libre)"
-                cpu_txt = f"{psutil.cpu_percent(interval=0.05):.0f} %"
-            except Exception:
-                pass
-
-        rb_sz, rb_cnt = get_recycle_bin_info()
         detected_cnt = len(self.app.scanner.results)
         det_txt = f"{detected_cnt:,} ({human_size(self.app.scanner.total_size)})".replace(",", " ") if detected_cnt else "Aucune"
 
-        for idx, (tag, val, sub) in enumerate(
+        for idx, (key, tag, val, sub) in enumerate(
             [
-                ("DISQUES", human_size(total_free) if total_free else "N/A", "Espace libre cumulé"),
-                ("CHARGE", f"CPU {cpu_txt}", ram_txt),
-                ("CORBEILLE", human_size(rb_sz), f"{rb_cnt} élément(s)"),
-                ("DERNIÈRE ANALYSE", det_txt, "Éléments détectés"),
+                ("disks", "DISQUES", "…", "Espace libre cumulé"),
+                ("load", "CHARGE", "…", "Mesure en cours"),
+                ("bin", "CORBEILLE", "…", "Lecture en cours"),
+                ("scan", "DERNIÈRE ANALYSE", det_txt, "Éléments détectés"),
             ]
         ):
             card = ctk.CTkFrame(kpi, height=96, **card_kwargs(10))
@@ -560,8 +709,11 @@ class HomePage(ctk.CTkFrame):
             inner = ctk.CTkFrame(card, fg_color="transparent")
             inner.pack(fill="both", expand=True, padx=14, pady=12)
             ctk.CTkLabel(inner, text=tag, font=("Segoe UI", 9, "bold"), text_color=COLORS["text_muted"], anchor="w").pack(anchor="w")
-            ctk.CTkLabel(inner, text=val, font=FONTS["subheading"], text_color=COLORS["text_primary"], anchor="w").pack(anchor="w", pady=(4, 2))
-            ctk.CTkLabel(inner, text=sub, font=FONTS["tiny"], text_color=COLORS["text_secondary"], anchor="w").pack(anchor="w")
+            val_lbl = ctk.CTkLabel(inner, text=val, font=FONTS["subheading"], text_color=COLORS["text_primary"], anchor="w")
+            val_lbl.pack(anchor="w", pady=(4, 2))
+            sub_lbl = ctk.CTkLabel(inner, text=sub, font=FONTS["tiny"], text_color=COLORS["text_secondary"], anchor="w")
+            sub_lbl.pack(anchor="w")
+            self._kpi_labels[key] = (val_lbl, sub_lbl)
 
         # Modes d'analyse rapide
         ctk.CTkLabel(scroll, text="Analyses", font=FONTS["subheading"], text_color=COLORS["text_primary"]).pack(anchor="w", pady=(2, 8))
@@ -610,8 +762,11 @@ class HomePage(ctk.CTkFrame):
             btn_kw = primary_btn_kwargs() if is_primary else secondary_btn_kwargs()
             ctk.CTkButton(inner, text="Lancer →", font=FONTS["small_bold"], height=32, width=124, corner_radius=7, **btn_kw, command=cmd).pack(anchor="w")
 
-        def _on_grid_resize(event):
-            logical_w = event.width / max(1.0, self.app.dpi_scale)
+        def _apply_wrap(width: int):
+            self._resize_job = None
+            if not self.winfo_exists():
+                return
+            logical_w = width / max(1.0, self.app.dpi_scale)
             col_wrap = max(210, int(logical_w / 2) - 58)
             full_wrap = max(460, int(logical_w) - 24)
             for lbl in self._mode_desc_labels:
@@ -619,6 +774,15 @@ class HomePage(ctk.CTkFrame):
                     lbl.configure(wraplength=col_wrap)
             if subtitle.winfo_exists():
                 subtitle.configure(wraplength=full_wrap)
+
+        def _on_grid_resize(event):
+            # Ignorer les micro-variations et regrouper les événements pendant le redimensionnement
+            if abs(event.width - self._last_grid_width) < 12:
+                return
+            self._last_grid_width = event.width
+            if self._resize_job is not None:
+                self.after_cancel(self._resize_job)
+            self._resize_job = self.after(120, lambda w=event.width: _apply_wrap(w))
 
         modes_grid.bind("<Configure>", _on_grid_resize)
 
@@ -763,7 +927,15 @@ class ScanPage(ctk.CTkFrame):
             wraplength=480,
         )
         self.cfg_summary_lbl.pack(side="left", fill="x", expand=True, padx=(16, 0))
-        btn_row.bind("<Configure>", lambda e: self.cfg_summary_lbl.configure(wraplength=max(200, int(e.width / max(1.0, self.app.dpi_scale)) - 220)))
+        self._btn_row_width = 0
+
+        def _on_btn_row_resize(e):
+            if abs(e.width - self._btn_row_width) < 12:
+                return
+            self._btn_row_width = e.width
+            self.cfg_summary_lbl.configure(wraplength=max(200, int(e.width / max(1.0, self.app.dpi_scale)) - 220))
+
+        btn_row.bind("<Configure>", _on_btn_row_resize)
 
         center = ctk.CTkFrame(container, **card_kwargs(12))
         center.pack(fill="both", expand=True)
@@ -869,27 +1041,38 @@ class ScanPage(ctk.CTkFrame):
         self.title_label.configure(text="Analyse en cours" + "." * self._dots)
         self.after(450, self._animate_dots)
 
+    def _set_if_changed(self, key: str, widget, text: str) -> None:
+        # Chaque configure() d'un widget CustomTkinter redessine son canvas : ne le faire
+        # que si la valeur affichée change vraiment.
+        if self._shown.get(key) != text:
+            self._shown[key] = text
+            widget.configure(text=text)
+
     def _poll(self):
         if not self.winfo_exists():
             return
         sc = self.app.scanner
-        self.lbl_traversed.configure(text=f"{sc.files_traversed:,}".replace(",", " "))
-        self.lbl_detected.configure(text=f"{sc.files_detected:,}".replace(",", " "))
-        self.lbl_space.configure(text=human_size(sc.total_size))
+        if not hasattr(self, "_shown"):
+            self._shown: Dict[str, Any] = {}
+        self._set_if_changed("trav", self.lbl_traversed, f"{sc.files_traversed:,}".replace(",", " "))
+        self._set_if_changed("det", self.lbl_detected, f"{sc.files_detected:,}".replace(",", " "))
+        self._set_if_changed("space", self.lbl_space, human_size(sc.total_size))
         elapsed = int(time.time() - self.start_time) if self.start_time else 0
         m, s = divmod(elapsed, 60)
-        self.lbl_time.configure(text=f"{m:02d}:{s:02d}")
-        self.phase_label.configure(text=sc.phase_label)
+        self._set_if_changed("time", self.lbl_time, f"{m:02d}:{s:02d}")
+        self._set_if_changed("phase", self.phase_label, sc.phase_label)
         p = min(max(sc.progress, 0.0), 1.0)
-        self.progress_bar.set(p)
-        self.progress_pct.configure(text=f"{int(p * 100)} %")
+        pct_txt = f"{int(p * 100)} %"
+        if self._shown.get("pct") != pct_txt:
+            self.progress_bar.set(p)
+        self._set_if_changed("pct", self.progress_pct, pct_txt)
         if sc.current_file:
-            self.file_label.configure(text=truncate_middle(sc.current_file, 85))
+            self._set_if_changed("file", self.file_label, truncate_middle(sc.current_file, 85))
         if sc.permission_skipped > 0:
-            self.perm_label.configure(text=f"{sc.permission_skipped} éléments protégés ignorés (mode standard)")
+            self._set_if_changed("perm", self.perm_label, f"{sc.permission_skipped} éléments protégés ignorés (mode standard)")
 
         if sc.is_scanning:
-            self.after(90, self._poll)
+            self.after(150, self._poll)
         else:
             self._on_complete()
 
@@ -950,6 +1133,10 @@ class ResultsPage(ctk.CTkFrame):
         self._search_after_id = None
         self._last_inspected: Optional[DetectedFile] = None
         self._advice_cache: Dict[tuple, FileAdvice] = {}
+        self._search_index: Dict[int, str] = {}
+        self._render_job: Optional[str] = None
+        self._render_token = 0
+        self._inspector_width = 0
 
         self.search_var = ctk.StringVar(value="")
         self.cat_filter_var = ctk.StringVar(value="Toutes les catégories")
@@ -962,6 +1149,16 @@ class ResultsPage(ctk.CTkFrame):
         else:
             self._build()
             self._apply_filters()
+
+    def destroy(self):
+        # Annuler l'insertion différée des lignes : évite des callbacks Tcl orphelins
+        if self._render_job is not None:
+            try:
+                self.after_cancel(self._render_job)
+            except Exception:
+                pass
+            self._render_job = None
+        super().destroy()
 
     def _show_empty(self):
         c = ctk.CTkFrame(self, fg_color="transparent")
@@ -1110,7 +1307,7 @@ class ResultsPage(ctk.CTkFrame):
             anchor="w",
         )
         self.inspector_lbl.pack(side="left", fill="x", expand=True)
-        self.inspector.bind("<Configure>", lambda _e: self._refresh_inspector_label())
+        self.inspector.bind("<Configure>", self._on_inspector_resize)
 
         table_wrap = ctk.CTkFrame(self, **card_kwargs(10))
         table_wrap.pack(fill="both", expand=True, padx=24, pady=(0, 8))
@@ -1180,6 +1377,14 @@ class ResultsPage(ctk.CTkFrame):
             self._advice_cache[key] = advice
         return advice
 
+    def _haystack(self, f: DetectedFile) -> str:
+        key = id(f)
+        hay = self._search_index.get(key)
+        if hay is None:
+            hay = f"{f.path}\n{f.reason}\n{f.category_name}\n{self._get_advice(f).verdict}".casefold()
+            self._search_index[key] = hay
+        return hay
+
     def _apply_filters(self):
         q = self.search_var.get().strip().lower()
         cat_id = self.cat_option_map.get(self.cat_filter_var.get())
@@ -1194,12 +1399,7 @@ class ResultsPage(ctk.CTkFrame):
                 continue
             if min_sz and f.size < min_sz:
                 continue
-            if q and (
-                q not in f.path.lower()
-                and q not in f.reason.lower()
-                and q not in f.category_name.lower()
-                and q not in self._get_advice(f).verdict.casefold()
-            ):
+            if q and q not in self._haystack(f):
                 continue
             items.append(f)
 
@@ -1238,7 +1438,17 @@ class ResultsPage(ctk.CTkFrame):
         }
         self.filtered_items.sort(key=key_funcs.get(self.sort_col, lambda f: f.size), reverse=self.sort_desc)
 
+    _RENDER_FIRST_CHUNK = 400
+    _RENDER_CHUNK = 800
+
     def _render_table(self):
+        if self._render_job is not None:
+            try:
+                self.after_cancel(self._render_job)
+            except Exception:
+                pass
+            self._render_job = None
+        self._render_token += 1
         self.tree.delete(*self.tree.get_children())
         self.iid_to_item.clear()
 
@@ -1249,13 +1459,25 @@ class ResultsPage(ctk.CTkFrame):
 
         start = self.page_index * self.page_size
         end = min(total, start + self.page_size)
-        risk_labels = {"low": "Faible", "medium": "Modéré", "high": "Vérifier"}
+        page_items = self.filtered_items[start:end]
+        self.page_lbl.configure(text=f"P. {self.page_index + 1}/{total_pages} ({total:,})".replace(",", " "))
+        # Première tranche immédiate (visible), le reste par lots via after() : l'interface
+        # reste réactive même avec « Tout afficher » sur des centaines de milliers de lignes.
+        first = self._RENDER_FIRST_CHUNK
+        self._insert_rows(page_items, 0, min(first, len(page_items)))
+        if len(page_items) > first:
+            self._schedule_rows(page_items, first, self._render_token)
 
-        for idx, f in enumerate(self.filtered_items[start:end]):
+    _RISK_LABELS = {"low": "Faible", "medium": "Modéré", "high": "Vérifier"}
+
+    def _insert_rows(self, page_items: List[DetectedFile], begin: int, end: int) -> None:
+        insert = self.tree.insert
+        for idx in range(begin, end):
+            f = page_items[idx]
             iid = str(idx)
             self.iid_to_item[iid] = f
             advice = self._get_advice(f)
-            self.tree.insert(
+            insert(
                 "",
                 "end",
                 iid=iid,
@@ -1265,7 +1487,7 @@ class ResultsPage(ctk.CTkFrame):
                     f.category_name,
                     f.size_human,
                     f.modified_date,
-                    risk_labels.get(f.risk, f.risk),
+                    self._RISK_LABELS.get(f.risk, f.risk),
                     f"{advice.verdict} ({advice.confidence}/100)",
                     f.reason,
                     f.path,
@@ -1273,7 +1495,24 @@ class ResultsPage(ctk.CTkFrame):
                 tags=(f.risk,),
             )
 
-        self.page_lbl.configure(text=f"P. {self.page_index + 1}/{total_pages} ({total:,})".replace(",", " "))
+    def _schedule_rows(self, page_items: List[DetectedFile], begin: int, token: int) -> None:
+        def _step():
+            self._render_job = None
+            if token != self._render_token or not self.winfo_exists():
+                return
+            end = min(len(page_items), begin + self._RENDER_CHUNK)
+            self._insert_rows(page_items, begin, end)
+            if end < len(page_items):
+                self._schedule_rows(page_items, end, token)
+
+        self._render_job = self.after(1, _step)
+
+    def _refresh_selection_cells(self) -> None:
+        """Met à jour la seule colonne ☑ des lignes affichées (sans reconstruire le tableau)."""
+        tree_set = self.tree.set
+        for iid, item in self.iid_to_item.items():
+            tree_set(iid, "sel", "☑" if item.selected else "☐")
+        self._update_selection_summary()
 
     def _on_tree_click(self, event):
         if self.tree.identify("region", event.x, event.y) != "cell" or self.tree.identify_column(event.x) != "#1":
@@ -1321,6 +1560,12 @@ class ResultsPage(ctk.CTkFrame):
             sel = self.tree.selection()
             iid = sel[0] if sel else ""
         return self.iid_to_item.get(iid)
+
+    def _on_inspector_resize(self, event):
+        if abs(event.width - self._inspector_width) < 8:
+            return
+        self._inspector_width = event.width
+        self._refresh_inspector_label()
 
     def _refresh_inspector_label(self):
         if not self.winfo_exists() or not self._last_inspected:
@@ -1371,6 +1616,7 @@ class ResultsPage(ctk.CTkFrame):
         self.app.scanner.results = [f for f in self.app.scanner.results if os.path.normcase(os.path.normpath(f.path)) != norm]
         self.app.scanner.total_size = sum(f.size for f in self.app.scanner.results)
         self.app.scanner.files_detected = len(self.app.scanner.results)
+        self._search_index.clear()
         self.app.refresh_sidebar_status()
         self._apply_filters()
 
@@ -1380,28 +1626,25 @@ class ResultsPage(ctk.CTkFrame):
             ConfirmDialog(self, self.app, [item])
 
     def _select_safe_only(self):
+        # « Sans risque » = risque faible ET pas jugé important par le conseiller local
         for f in self.app.scanner.results:
-            f.selected = f.risk == "low"
-        self._render_table()
-        self._update_selection_summary()
+            f.selected = f.risk == "low" and self._get_advice(f).verdict != "Important — Conserver"
+        self._refresh_selection_cells()
 
     def _select_filtered(self):
         for f in self.filtered_items:
             f.selected = True
-        self._render_table()
-        self._update_selection_summary()
+        self._refresh_selection_cells()
 
     def _deselect_filtered(self):
         for f in self.filtered_items:
             f.selected = False
-        self._render_table()
-        self._update_selection_summary()
+        self._refresh_selection_cells()
 
     def _invert_filtered(self):
         for f in self.filtered_items:
             f.selected = not f.selected
-        self._render_table()
-        self._update_selection_summary()
+        self._refresh_selection_cells()
 
     def _update_selection_summary(self):
         sel_files = [f for f in self.app.scanner.results if f.selected]
@@ -1646,7 +1889,9 @@ class CleaningProgress(ctk.CTkToplevel):
         self._poll()
 
     def _clean(self):
-        ordered = sorted(self.files, key=lambda it: (not it.is_dir, -it.path.count("\\")))
+        files, kept = protect_last_copies(list(self.files))
+        self._errors.extend(kept)
+        ordered = sorted(files, key=lambda it: (not it.is_dir, -it.path.count("\\")))
         for idx, f in enumerate(ordered):
             self._current = idx + 1
             try:

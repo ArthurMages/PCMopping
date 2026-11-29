@@ -90,6 +90,47 @@ def _audit_display_path(value: object) -> str:
     return str(value or "—").replace("\r", " ").replace("\n", " ")
 
 
+def _run_async(app: Any, work: Callable[[], Any], on_done: Callable[[Any], None]) -> None:
+    """Délègue un travail bloquant au pool d'arrière-plan de l'application (repli synchrone)."""
+    runner = getattr(app, "run_in_background", None)
+    if callable(runner):
+        runner(work, on_done)
+        return
+    try:
+        result = work()
+    except Exception as exc:
+        result = exc
+    on_done(result)
+
+
+_PAGE_CHUNK = 50
+
+
+def _collect_process_snapshot() -> tuple:
+    cpu = None
+    vm = None
+    if HAS_PSUTIL:
+        try:
+            cpu = psutil.cpu_percent(interval=0.05)
+            vm = psutil.virtual_memory()
+        except Exception:
+            pass
+    try:
+        procs = get_running_processes(150)
+    except Exception:
+        procs = []
+    return cpu, vm, procs
+
+
+def _tools_job_runner(results: "queue.SimpleQueue", job_id: int, work: Callable[[], Any], default: Any) -> None:
+    try:
+        result = work()
+    except Exception:
+        result = default
+    work = None
+    results.put((job_id, result))
+
+
 def _px(app: Any, logical_px: int) -> int:
     fn = getattr(app, "px", None)
     return fn(logical_px) if callable(fn) else logical_px
@@ -691,6 +732,8 @@ class ToolsPage(ctk.CTkFrame):
         self._poll_scheduled = False
         self._loaded_tabs: set = set()
         self._loading_count = 0
+        self._job_seq = 0
+        self._job_callbacks: Dict[int, Callable[[Any], None]] = {}
 
         self._startup_map: Dict[str, StartupItem] = {}
         self._prog_map: Dict[str, InstalledProgram] = {}
@@ -716,6 +759,21 @@ class ToolsPage(ctk.CTkFrame):
         self._wipe_cancel.set()
         super().destroy()
 
+    def _start_job(self, work: Callable[[], Any], apply: Callable[[Any], None], default: Any = None) -> None:
+        """Lance work() dans un thread ; apply(résultat) s'exécute sur le thread UI.
+
+        Le thread ne reçoit aucune référence à la page : si l'utilisateur quitte l'onglet avant
+        la fin (schtasks peut prendre plusieurs secondes), la page n'est jamais libérée depuis
+        le thread de travail, ce que Tkinter ne supporte pas.
+        """
+        self._job_seq += 1
+        self._job_callbacks[self._job_seq] = apply
+        threading.Thread(
+            target=_tools_job_runner,
+            args=(self._ui_queue, self._job_seq, work, default),
+            daemon=True,
+        ).start()
+
     def _dispatch_ui(self, fn: Callable[[], None]) -> None:
         """Enfile un callback pour exécution exclusive sur le thread UI principal."""
         if not self._destroyed.is_set():
@@ -736,7 +794,12 @@ class ToolsPage(ctk.CTkFrame):
             except queue.Empty:
                 break
             try:
-                fn()
+                if isinstance(fn, tuple):  # résultat d'un _start_job
+                    callback = self._job_callbacks.pop(fn[0], None)
+                    if callback is not None:
+                        callback(fn[1])
+                else:
+                    fn()
             except Exception:
                 pass
         if (self._loading_count > 0 or self._wipe_running or not self._ui_queue.empty()) and not self._destroyed.is_set():
@@ -807,14 +870,7 @@ class ToolsPage(ctk.CTkFrame):
         self.startup_summary_lbl.configure(text="Chargement…")
         self._ensure_polling()
 
-        def _worker():
-            try:
-                items = get_startup_items()
-            except Exception:
-                items = []
-            self._dispatch_ui(lambda: self._apply_startup_items(items))
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_job(get_startup_items, self._apply_startup_items, default=[])
 
     def _apply_startup_items(self, items: List[StartupItem]):
         self._loading_count = max(0, self._loading_count - 1)
@@ -907,14 +963,7 @@ class ToolsPage(ctk.CTkFrame):
         self.prog_summary_lbl.configure(text="Chargement des logiciels installés…")
         self._ensure_polling()
 
-        def _worker():
-            try:
-                progs = get_installed_programs()
-            except Exception:
-                progs = []
-            self._dispatch_ui(lambda: self._apply_programs(progs))
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_job(get_installed_programs, self._apply_programs, default=[])
 
     def _apply_programs(self, progs: List[InstalledProgram]):
         self._loading_count = max(0, self._loading_count - 1)
@@ -1011,14 +1060,7 @@ class ToolsPage(ctk.CTkFrame):
         self.ext_summary_lbl.configure(text="Chargement des extensions…")
         self._ensure_polling()
 
-        def _worker():
-            try:
-                exts = get_browser_extensions()
-            except Exception:
-                exts = []
-            self._dispatch_ui(lambda: self._apply_extensions(exts))
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_job(get_browser_extensions, self._apply_extensions, default=[])
 
     def _apply_extensions(self, exts: List[BrowserExtension]):
         self._loading_count = max(0, self._loading_count - 1)
@@ -1086,14 +1128,7 @@ class ToolsPage(ctk.CTkFrame):
         inc_ms = self.include_ms_tasks_var.get()
         self._ensure_polling()
 
-        def _worker():
-            try:
-                tasks = get_scheduled_tasks_list(include_microsoft=inc_ms)
-            except Exception:
-                tasks = []
-            self._dispatch_ui(lambda: self._apply_tasks(tasks))
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_job(lambda: get_scheduled_tasks_list(include_microsoft=inc_ms), self._apply_tasks, default=[])
 
     def _apply_tasks(self, tasks: List[ScheduledTaskInfo]):
         self._loading_count = max(0, self._loading_count - 1)
@@ -1384,22 +1419,7 @@ class ToolsPage(ctk.CTkFrame):
         self._loading_count += 1
         self._ensure_polling()
 
-        def _worker():
-            cpu = None
-            vm = None
-            if HAS_PSUTIL:
-                try:
-                    cpu = psutil.cpu_percent(interval=0.05)
-                    vm = psutil.virtual_memory()
-                except Exception:
-                    pass
-            try:
-                procs = get_running_processes(150)
-            except Exception:
-                procs = []
-            self._dispatch_ui(lambda: self._apply_procs(cpu, vm, procs))
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_job(_collect_process_snapshot, lambda snap: self._apply_procs(*snap), default=(None, None, []))
 
     def _apply_procs(self, cpu, vm, procs: List[ProcessInfo]):
         self._loading_count = max(0, self._loading_count - 1)
@@ -1816,8 +1836,29 @@ class HistoryPage(ctk.CTkFrame):
         if not history:
             ctk.CTkLabel(scroll, text="Aucune opération enregistrée pour l'instant.", font=FONTS["body"], text_color=COLORS["text_muted"]).pack(anchor="w", pady=20)
 
-        for entry in history:
-            row = ctk.CTkFrame(scroll, **card_kwargs(10))
+        self._history_box = ctk.CTkFrame(scroll, fg_color="transparent")
+        self._history_box.pack(fill="x")
+        self._history_shown = 0
+        self._history_more_btn = ctk.CTkButton(
+            scroll,
+            text="Afficher plus",
+            height=30,
+            font=FONTS["tiny"],
+            corner_radius=6,
+            **secondary_btn_kwargs(),
+            command=self._render_more_history,
+        )
+        self._render_more_history()
+
+        self._build_audit_card(scroll)
+
+    def _render_more_history(self) -> None:
+        """Affiche l'historique par tranches (150 cartes CTk d'un coup figent la page)."""
+        history = self.app.config_data.history
+        start = self._history_shown
+        end = min(len(history), start + 30)
+        for entry in history[start:end]:
+            row = ctk.CTkFrame(self._history_box, **card_kwargs(10))
             row.pack(fill="x", pady=4)
             inner = ctk.CTkFrame(row, fg_color="transparent")
             inner.pack(fill="x", padx=16, pady=10)
@@ -1840,7 +1881,15 @@ class HistoryPage(ctk.CTkFrame):
                 text_color=COLORS["text_primary"],
                 anchor="w",
             ).pack(side="left", fill="x", expand=True)
+        self._history_shown = end
+        if end < len(history):
+            self._history_more_btn.configure(text=f"Afficher plus ({len(history) - end} restants)")
+            if not self._history_more_btn.winfo_manager():
+                self._history_more_btn.pack(after=self._history_box, pady=(6, 0))
+        elif self._history_more_btn.winfo_manager():
+            self._history_more_btn.pack_forget()
 
+    def _build_audit_card(self, scroll) -> None:
         card = ctk.CTkFrame(scroll, **card_kwargs(10))
         card.pack(fill="x", pady=(18, 8))
         inner = ctk.CTkFrame(card, fg_color="transparent")
@@ -1899,16 +1948,30 @@ class HistoryPage(ctk.CTkFrame):
         self._refresh_audit()
 
     def _refresh_audit(self) -> None:
+        self.audit_text.configure(state="normal")
+        self.audit_text.delete("1.0", "end")
+        self.audit_text.insert("1.0", "Lecture du journal d'audit…")
+        self.audit_text.configure(state="disabled")
+        _run_async(self.app, self._read_audit_text, self._show_audit_text)
+
+    @staticmethod
+    def _read_audit_text() -> str:
         try:
             events = read_recent_audit_events(limit=100)
-            lines = [
-                f"{event.get('timestamp_utc', '—')}  |  {event.get('result', '—')}  |  "
-                f"{event.get('action', '—')}  |  {_audit_display_path(event.get('target_path'))}"
-                for event in events
-            ]
-            content = "\n".join(lines) if lines else "Aucun événement d'audit pour le moment."
         except AuditLogError as exc:
-            content = f"Impossible de lire le journal d'audit : {exc}"
+            return f"Impossible de lire le journal d'audit : {exc}"
+        lines = [
+            f"{event.get('timestamp_utc', '—')}  |  {event.get('result', '—')}  |  "
+            f"{event.get('action', '—')}  |  {_audit_display_path(event.get('target_path'))}"
+            for event in events
+        ]
+        return "\n".join(lines) if lines else "Aucun événement d'audit pour le moment."
+
+    def _show_audit_text(self, content) -> None:
+        if not self.winfo_exists() or not self.audit_text.winfo_exists():
+            return
+        if isinstance(content, Exception):
+            content = f"Impossible de lire le journal d'audit : {content}"
         self.audit_text.configure(state="normal")
         self.audit_text.delete("1.0", "end")
         self.audit_text.insert("1.0", content)
@@ -1988,11 +2051,17 @@ class QuarantinePage(ctk.CTkFrame):
     def _refresh(self) -> None:
         for child in self.items_frame.winfo_children():
             child.destroy()
-        try:
-            items = list_quarantined_items()
-        except (AuditLogError, QuarantineError, OSError) as exc:
+        self.status_label.configure(text="Lecture de la quarantaine…", text_color=COLORS["text_muted"])
+        _run_async(self.app, list_quarantined_items, self._on_items_loaded)
+
+    def _on_items_loaded(self, items) -> None:
+        if not self.winfo_exists():
+            return
+        for child in self.items_frame.winfo_children():  # deux actualisations rapprochées
+            child.destroy()
+        if isinstance(items, Exception):
             self.status_label.configure(
-                text=f"Impossible de lire la quarantaine : {exc}",
+                text=f"Impossible de lire la quarantaine : {items}",
                 text_color=COLORS["text_primary"],
             )
             return
@@ -2022,11 +2091,30 @@ class QuarantinePage(ctk.CTkFrame):
             ).pack(anchor="w", pady=20)
             return
 
+        self._items = items
+        self._shown_count = 0
+        self._more_btn = ctk.CTkButton(
+            self.items_frame,
+            text="Afficher plus",
+            height=30,
+            font=FONTS["tiny"],
+            corner_radius=6,
+            **secondary_btn_kwargs(),
+            command=self._render_more,
+        )
+        self._render_more()
+
+    def _render_more(self) -> None:
+        """Affiche les éléments par tranches de 50 : des milliers de cartes figeraient l'interface."""
         purge_disabled = (
             self.app.managed_policy.disable_permanent_delete
             or self.app.managed_policy.require_quarantine
         )
-        for item in items:
+        start = self._shown_count
+        end = min(len(self._items), start + _PAGE_CHUNK)
+        if self._more_btn.winfo_manager():
+            self._more_btn.pack_forget()
+        for item in self._items[start:end]:
             card = ctk.CTkFrame(self.items_frame, **card_kwargs(10))
             card.pack(fill="x", pady=4)
             content = ctk.CTkFrame(card, fg_color="transparent")
@@ -2072,6 +2160,10 @@ class QuarantinePage(ctk.CTkFrame):
                 justify="left",
                 wraplength=620,
             ).pack(anchor="w", fill="x", pady=(4, 0))
+        self._shown_count = end
+        if end < len(self._items):
+            self._more_btn.configure(text=f"Afficher plus ({len(self._items) - end} restants)")
+            self._more_btn.pack(pady=(6, 0))
 
     def _restore(self, item_id: str) -> None:
         try:
