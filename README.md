@@ -76,7 +76,8 @@ Pensée pour le grand public comme pour les utilisateurs avancés, l'application
 | Principe | Mise en œuvre concrète |
 | :--- | :--- |
 | **100 % local & sans télémétrie** | Aucune requête réseau envoyée par l'application, conseiller heuristique hors ligne, audit JSONL stocké localement. |
-| **Sûr par défaut** | Catégories sensibles décochées par défaut, Corbeille ou Quarantaine restaurable (sans écrasement), sauvegarde `.reg` UTF-16LE. |
+| **Sûr par défaut** | Catégories sensibles décochées par défaut, garde-fous anti-faux positifs (fichiers récents, projets, jeux, clés, dernière copie d'un doublon), Corbeille ou Quarantaine restaurable, sauvegarde `.reg` UTF-16LE. |
+| **Fluide** | Analyses, lectures disque/Corbeille et chargements lourds en arrière-plan ; tableaux paginés et remplis par lots, même avec des centaines de milliers de résultats. |
 | **Installation moderne & libre** | Installateur `.exe` pur Python demandant le dossier cible et les raccourcis Bureau / Menu Démarrer. |
 | **Protection système** | Parseur binaire `.lnk` (MS-SHLLINK), garde anti-placeholders OneDrive, blocage des jonctions NTFS et export CSV protégé. |
 
@@ -152,7 +153,20 @@ Pensée pour le grand public comme pour les utilisateurs avancés, l'application
 
 Python n'est pas nécessaire sur l'ordinateur cible. La désinstallation propre s'effectue depuis *Applications installées* de Windows, via le raccourci **Désinstaller PCMopping** ou avec `PCMopping.exe --uninstall`.
 
-*(Note : l'exécutable n'étant pas signé numériquement par un certificat éditeur payant, Microsoft Defender SmartScreen peut afficher un avertissement au premier lancement. À partir des prochaines publications CI, un fichier `SHA256SUMS.txt` accompagne également l'installateur dans les assets de release ; consultez [SECURITY.md](SECURITY.md).)*
+> [!TIP]
+> L'installateur n'est pas signé par un certificat éditeur payant : Microsoft Defender SmartScreen peut afficher un avertissement au premier lancement (*Informations complémentaires* → *Exécuter quand même*). Chaque release publie un fichier `SHA256SUMS.txt` pour vérifier que le fichier téléchargé est intact :
+>
+> ```powershell
+> Get-FileHash .\PCMopping-Setup-<version>.exe -Algorithm SHA256
+> ```
+>
+> L'empreinte affichée doit être identique à celle de `SHA256SUMS.txt`. Détails dans [SECURITY.md](SECURITY.md).
+
+### Premiers pas
+1. **Tableau de bord** → **Bilan Rapide** (ou *Analyser le poste* pour choisir un autre mode).
+2. **Fichiers détectés** : seuls les éléments sûrs sont cochés d'office. Lisez la colonne **Conseil local**, filtrez par catégorie ou risque, et ajoutez ce que vous voulez garder aux **exclusions** (clic droit).
+3. **Supprimer la sélection** → choisissez **Corbeille** ou **Quarantaine** pour pouvoir revenir en arrière.
+4. Un doute après coup ? La page **Quarantaine** restaure un élément à son emplacement d'origine.
 
 ### Lancer depuis les sources (développement)
 
@@ -169,7 +183,7 @@ pcmopping
 ```
 
 ### Options en ligne de commande
-- `PCMopping.exe --auto-clean` *(ou `python main.py --auto-clean`)* : nettoyage rapide silencieux des éléments sans risque (`risk == "low"`).
+- `PCMopping.exe --auto-clean` *(ou `python main.py --auto-clean`)* : nettoyage rapide silencieux des seuls éléments à risque faible **cochés par défaut** (jamais ceux jugés importants par le conseiller local), envoyés à la Corbeille si possible.
 - `PCMopping.exe --auto-clean --path "C:\Chemin\Cible"` : nettoyage automatique ciblé sur un dossier précis.
 - `PCMopping.exe --uninstall` *(optionnellement `--silent`)* : lance l'assistant de désinstallation locale.
 

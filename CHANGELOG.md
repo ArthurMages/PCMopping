@@ -6,7 +6,8 @@ Toutes les évolutions notables de **PCMopping** sont documentées dans ce fichi
 
 ## [À venir]
 
-_Aucun changement pour le moment._
+### Documentation
+- README : section « Premiers pas », vérification de l'empreinte SHA-256 de l'installateur, description précise de `--auto-clean` et des garde-fous dans les points clés.
 
 ---
 
